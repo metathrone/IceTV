@@ -943,7 +943,7 @@ export class D1Storage implements IStorage {
           keepKey,
         );
       }
-      this.deletePlayRecordKeys(username, deletedKeys);
+      await this.deletePlayRecordKeys(username, deletedKeys);
       return deletedKeys;
     })();
   }
@@ -1036,7 +1036,7 @@ export class D1Storage implements IStorage {
         }
       },
     );
-    save(username, entries);
+    await save(username, entries);
   }
 
   async getAllPlayRecords(
@@ -1207,7 +1207,7 @@ export class D1Storage implements IStorage {
   }
 
   async deletePlayRecords(userName: string, keys: string[]): Promise<void> {
-    this.deletePlayRecordKeys(normalizeUsername(userName), keys);
+    await this.deletePlayRecordKeys(normalizeUsername(userName), keys);
   }
 
   private async deletePlayRecordKeys(
@@ -1678,7 +1678,7 @@ export class D1Storage implements IStorage {
   ): ReturnType<IStorage['updateUserProfile']> {
     await this.ensureUserProfile(args[0]);
     try {
-      this.runListPlan(updateUserProfilePlan('sqlite', ...args));
+      await this.runListPlan(updateUserProfilePlan('sqlite', ...args));
     } catch (error) {
       if (isSqliteUniqueConstraintError(error)) throw new NicknameTakenError();
       throw error;
@@ -2179,7 +2179,7 @@ export class D1Storage implements IStorage {
     }
     const hashed = await hashPassword(password);
     try {
-      this.registerUserWithActivity(
+      await this.registerUserWithActivity(
         username,
         hashed,
         Date.now(),
@@ -2206,7 +2206,7 @@ export class D1Storage implements IStorage {
     identity?: OAuthIdentity,
     inviteCode?: string,
   ): Promise<void> {
-    this.d1.transaction(async () => {
+    await this.d1.transaction(async () => {
       // 第三方自动建号写入的是随机密码，记为未设密，允许用户免旧密码首次设置
       await this.stmts.registerUser.run(
         username,
@@ -2231,7 +2231,7 @@ export class D1Storage implements IStorage {
           now,
         );
       await this.insertUserProfile(username, nickname);
-      new D1UserAccess(this.d1).put({
+      await new D1UserAccess(this.d1).put({
         username,
         role: 'user',
         tags: userGroups,
@@ -2290,7 +2290,7 @@ export class D1Storage implements IStorage {
     }
     if (admin && (await verifyPassword(newPassword, old.password)).match)
       return true;
-    this.d1.transaction(async () => {
+    await this.d1.transaction(async () => {
       const result = await this.d1.run(
         'UPDATE users SET password = ?, password_set = 1 WHERE username = ? AND password = ?',
         hashed,
@@ -2317,7 +2317,7 @@ export class D1Storage implements IStorage {
     userName: string,
     permissions?: Parameters<IStorage['deleteUser']>[1],
   ): Promise<void> {
-    if (!this.deleteManagedUser(userName, undefined, permissions))
+    if (!(await this.deleteManagedUser(userName, undefined, permissions)))
       throw new Error('用户权限已变化，请刷新后重试');
   }
 
@@ -2330,11 +2330,11 @@ export class D1Storage implements IStorage {
   }
 
   async removeUserGroup(group: string) {
-    new D1UserAccess(this.d1).removeGroup(group);
+    await new D1UserAccess(this.d1).removeGroup(group);
   }
 
   async removeUserSource(source: string) {
-    new D1UserAccess(this.d1).removeSource(source);
+    await new D1UserAccess(this.d1).removeSource(source);
   }
 
   async deleteUserIfInactive(
@@ -2374,7 +2374,9 @@ export class D1Storage implements IStorage {
         )
           return false;
       }
-      this.runListPlan(new ListPlans('sqlite').deleteUserLikes(targetUser));
+      await this.runListPlan(
+        new ListPlans('sqlite').deleteUserLikes(targetUser),
+      );
       await this.d1.run(
         'DELETE FROM user_list_items WHERE list_id IN (SELECT id FROM user_lists WHERE username = ?)',
         targetUser,
@@ -2625,7 +2627,7 @@ export class D1Storage implements IStorage {
         historyLimit,
       );
     });
-    save(username, keyword);
+    await save(username, keyword);
   }
 
   async deleteSearchHistory(userName: string, keyword?: string): Promise<void> {
@@ -2661,7 +2663,7 @@ export class D1Storage implements IStorage {
     source: NonNullable<AdminConfig['LiveConfig']>[number],
     count: number,
   ): Promise<void> {
-    this.d1.transaction(async () => {
+    await this.d1.transaction(async () => {
       const row = (await this.stmts.getAdminConfig.get()) as
         | { config_json: string }
         | undefined;
@@ -2673,7 +2675,7 @@ export class D1Storage implements IStorage {
         live.ua === source.ua &&
         live.epg === source.epg
       )
-        new D1ConfigStateStore(this.d1).setCount(source.key, count);
+        await new D1ConfigStateStore(this.d1).setCount(source.key, count);
     })();
   }
 
@@ -2733,15 +2735,15 @@ export class D1Storage implements IStorage {
           statement = this.d1.prepare(write.sql);
           statements.set(write.sql, statement);
         }
-        statement.run(...write.params);
+        await statement.run(...write.params);
       }
-      stateStore.prune(current, config);
+      await stateStore.prune(current, config);
       for (const [key, count] of Object.entries(state?.liveCounts || {})) {
         if (config.LiveConfig?.some((live) => live.key === key))
-          stateStore.setCount(key, count);
+          await stateStore.setCount(key, count);
       }
       if (state?.subscription)
-        stateStore.saveSubscription(state.subscription.next);
+        await stateStore.saveSubscription(state.subscription.next);
       if (JSON.stringify(current) !== JSON.stringify(config))
         await this.stmts.setAdminConfig.run(JSON.stringify(config));
       return true;
@@ -3419,7 +3421,7 @@ export class D1Storage implements IStorage {
     if (rows.length === 0) return;
     const count = (value: number) =>
       Number.isFinite(value) && value >= 0 ? Math.floor(value) : 0;
-    this.d1.transaction(async () => {
+    await this.d1.transaction(async () => {
       const statement = this.d1.prepare(`INSERT INTO source_health_search (
         source, bucket_date, ok_count, empty_count, error_count, latency_ms_sum, latency_samples, updated_at
       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
@@ -3434,7 +3436,7 @@ export class D1Storage implements IStorage {
       for (const row of rows) {
         const source = row.source.trim().slice(0, 191);
         if (!source) continue;
-        statement.run(
+        await statement.run(
           source,
           row.bucketDate,
           count(row.okCount),
@@ -3514,7 +3516,7 @@ export class D1Storage implements IStorage {
   }
 
   async purgeSourceHealthBefore(beforeDate: string): Promise<void> {
-    this.d1.transaction(async () => {
+    await this.d1.transaction(async () => {
       await this.d1.run(
         'DELETE FROM source_health_search WHERE bucket_date < ?',
         beforeDate,
@@ -3537,10 +3539,10 @@ export class D1Storage implements IStorage {
          failure_count = failure_count + excluded.failure_count,
          updated_at = excluded.updated_at`,
     );
-    this.d1.transaction(async () => {
+    await this.d1.transaction(async () => {
       const now = Date.now();
       for (const row of rows) {
-        statement.run(
+        await statement.run(
           row.source,
           row.bucketDate,
           row.reason,
