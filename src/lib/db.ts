@@ -33,6 +33,11 @@ import {
 async function createStorage(): Promise<IStorage> {
   const storageType = getStorageType();
 
+  if (storageType === 'd1') {
+    const { D1Storage } = await import('@/lib/d1.db');
+    return new D1Storage();
+  }
+
   if (storageType === 'mysql') {
     const { MySqlStorage } = await import('@/lib/mysql.db');
     return new MySqlStorage();
@@ -62,7 +67,7 @@ function generateStorageKey(source: string, id: string): string {
 // 导出便捷方法
 class DbManager {
   async backupSqlite(filename: string): Promise<string | undefined> {
-    if (getStorageType() === 'mysql') return undefined;
+    if (getStorageType() !== 'localdb') return undefined;
     const { LocalSqliteStorage } = await import('@/lib/sqlite.db');
     const storage = await this.getStorage();
     if (!(storage instanceof LocalSqliteStorage)) {

@@ -1,4 +1,4 @@
-export type StorageType = 'localdb' | 'mysql';
+export type StorageType = 'localdb' | 'mysql' | 'd1';
 
 function normalizeStorageType(value: string | undefined): StorageType | null {
   if (!value) {
@@ -6,6 +6,10 @@ function normalizeStorageType(value: string | undefined): StorageType | null {
   }
 
   const normalized = value.trim().toLowerCase();
+
+  if (normalized === 'd1') {
+    return 'd1';
+  }
 
   if (normalized === 'mysql') {
     return 'mysql';

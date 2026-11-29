@@ -1,0 +1,73 @@
+name: Weekly Sync Upstream & Deploy to Cloudflare Workers
+
+on:
+  schedule:
+    - cron: '0 6 * * 3' # 每周三 UTC 06:00 (北京时间 14:00) 错峰同步上游
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+    paths:
+      - 'src/**'
+      - 'd1-migrations/**'
+      - 'open-next.config.ts'
+      - 'wrangler.jsonc'
+      - 'cloudflare.config.ts'
+      - 'next.config.js'
+      - '.github/workflows/auto-sync-and-deploy.yml'
+
+permissions:
+  contents: write
+
+jobs:
+  sync-and-deploy:
+    name: Sync Upstream & Deploy IceTV (CF Workers + D1)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          token: ${{ secrets.SYNC_TOKEN || secrets.GITHUB_TOKEN }}
+
+      - name: Sync upstream naseaoi/IceTV
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git remote add upstream https://github.com/naseaoi/IceTV.git 2>/dev/null || true
+          git fetch upstream main
+          UPSTREAM_DIFF=$(git rev-list HEAD..upstream/main --count)
+          echo "Upstream commits ahead: $UPSTREAM_DIFF"
+          if [ "$UPSTREAM_DIFF" -gt 0 ]; then
+            git merge -X ours upstream/main -m "chore: sync upstream IceTV preserving CF D1 config [skip ci]" || {
+              git checkout --ours open-next.config.ts wrangler.jsonc cloudflare.config.ts next.config.js package.json pnpm-lock.yaml .github/ || true
+              git add -A
+              git commit -m "chore: resolve upstream merge conflicts [skip ci]" || true
+            }
+            git push origin main
+          fi
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "pnpm"
+
+      - name: Install dependencies
+        run: pnpm install --ignore-scripts
+
+      - name: Build OpenNext Cloudflare Worker
+        env:
+          NEXT_PUBLIC_STORAGE_TYPE: d1
+        run: npx opennextjs-cloudflare build
+
+      - name: Deploy to Cloudflare Workers
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: npx wrangler deploy

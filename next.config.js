@@ -52,7 +52,7 @@ const nextConfig = {
   },
 
   images: {
-    unoptimized: false,
+    unoptimized: true,
     formats: ['image/avif', 'image/webp'],
     minimumCacheTTL: 7 * 24 * 60 * 60,
     qualities: [60, 72, 75],

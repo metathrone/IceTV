@@ -1,0 +1,27 @@
+{
+  "name": "icetv",
+  "main": ".open-next/worker.js",
+  "compatibility_date": "2025-05-05",
+  "compatibility_flags": ["nodejs_compat", "enable_weak_ref"],
+  "assets": {
+    "directory": ".open-next/assets",
+    "binding": "ASSETS"
+  },
+  "routes": [
+    {
+      "pattern": "ice.rushia.eu.org",
+      "custom_domain": true
+    }
+  ],
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "icetv-db",
+      "database_id": "9683d9b1-c03d-46f0-93ec-db503e0f42d4"
+    }
+  ],
+  "vars": {
+    "NEXT_PUBLIC_STORAGE_TYPE": "d1",
+    "CACHE_PROFILE": "small"
+  }
+}
