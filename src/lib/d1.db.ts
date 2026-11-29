@@ -1,6 +1,5 @@
 import 'server-only';
 
-import { D1Runner } from './d1-client';
 import { randomUUID } from 'crypto';
 
 import type { InviteCode } from '@/features/admin/services/inviteCodes';
@@ -45,7 +44,6 @@ import {
   type ListPlan,
   type ListRow,
   ListPlans,
-  listSchema,
 } from '@/features/lists/lib/list-storage';
 import { annualActivityPlan } from '@/features/playback-stats/lib/annual-activity-storage';
 import {
@@ -59,10 +57,7 @@ import {
   sourceUsageSql,
 } from '@/features/playback-stats/lib/source-usage';
 import { SEARCH_HISTORY_LIMIT } from '@/features/search/lib/searchQuery';
-import {
-  ViewingHappinessPlans,
-  viewingHappinessSchema,
-} from '@/features/time-capsule/storage';
+import { ViewingHappinessPlans } from '@/features/time-capsule/storage';
 import {
   type AnnouncementRow,
   ANNOUNCEMENT_INSERT_SQL,
@@ -80,6 +75,10 @@ import {
   buildMetadataRefreshPage,
   metadataRefreshPageQuery,
 } from '@/lib/cron/metadata-candidates';
+import { D1ConfigStateStore } from '@/lib/d1-config-state-store';
+import { D1InviteCodeStore } from '@/lib/d1-invite-code-store';
+import { D1ResourceStore } from '@/lib/d1-resource-store';
+import { D1UserAccess } from '@/lib/d1-user-access';
 import {
   type InviteCodePurge,
   type InviteCodeQuery,
@@ -89,7 +88,6 @@ import {
   type OAuthBindResult,
   type OAuthIdentity,
   OAUTH_INSERT,
-  OAUTH_SCHEMA,
   oauthIdentityParams,
   readOAuthIdentity,
 } from '@/lib/oauth-identity';
@@ -104,7 +102,6 @@ import {
   newProfileId,
   NicknameTakenError,
   ReviewSocialStorage,
-  socialSchema,
   updateUserProfilePlan,
 } from '@/lib/review-social-storage';
 import {
@@ -112,14 +109,9 @@ import {
   pruneSharedCacheBatches,
   SHARED_CACHE_MAX_ENTRIES,
 } from '@/lib/shared-cache-maintenance';
-import { D1ConfigStateStore } from '@/lib/d1-config-state-store';
-import { D1InviteCodeStore } from '@/lib/d1-invite-code-store';
-import { D1ResourceStore } from '@/lib/d1-resource-store';
-import { D1UserAccess } from '@/lib/d1-user-access';
 import {
   canManageUserAccess,
   removedAccessReferences,
-  userAccessSchema,
 } from '@/lib/user-access';
 import {
   StoredUserDanmaku,
@@ -127,7 +119,6 @@ import {
   USER_DANMAKU_INSERT,
   USER_DANMAKU_PROJECTION,
   userDanmakuPageSql,
-  userDanmakuSchema,
   userDanmakuValues,
 } from '@/lib/user-danmaku-storage';
 import { mergeUserMessageState } from '@/lib/user-message-state';
@@ -140,7 +131,6 @@ import {
   pendingPermissionNotices,
   pendingPermissionNoticesQuery,
   permissionNoticeWrite,
-  userNoticeSchema,
   UserNoticeStorage,
 } from '@/lib/user-notice-storage';
 import { validateNickname } from '@/lib/user-profile';
@@ -167,6 +157,7 @@ import type {
 } from '@/lib/watch-level-types';
 import { AdminConfig } from '@/types/admin';
 
+import { D1Runner } from './d1-client';
 import { hashPassword, verifyPassword } from './password';
 import {
   ANNUAL_BUCKETS_SQL,
@@ -255,40 +246,6 @@ const SQLITE_NON_LIVE_FAVORITE_WHERE = `
     ELSE 1
   END = 1`;
 
-function parseBusyTimeoutMs(raw: string | undefined, fallback: number): number {
-  if (!raw) {
-    return fallback;
-  }
-  const value = Number.parseInt(raw, 10);
-  return Number.isFinite(value) && value > 0 ? value : fallback;
-}
-
-function parseNonNegativeInt(
-  raw: string | undefined,
-  fallback: number,
-): number {
-  if (!raw) {
-    return fallback;
-  }
-  const value = Number.parseInt(raw, 10);
-  return Number.isFinite(value) && value >= 0 ? value : fallback;
-}
-
-function sleepSync(ms: number): void {
-  const sab = new SharedArrayBuffer(4);
-  const view = new Int32Array(sab);
-  Atomics.wait(view, 0, 0, ms);
-}
-
-function isSqliteBusyError(error: unknown): boolean {
-  if (!(error instanceof Error)) {
-    return false;
-  }
-
-  const code = (error as Error & { code?: string }).code;
-  return code === 'SQLITE_BUSY' || /database is locked/i.test(error.message);
-}
-
 function isSqliteUniqueConstraintError(error: unknown): boolean {
   if (!error || typeof error !== 'object') return false;
   const { code, message } = error as { code?: unknown; message?: unknown };
@@ -297,29 +254,6 @@ function isSqliteUniqueConstraintError(error: unknown): boolean {
     code === 'SQLITE_CONSTRAINT_UNIQUE' ||
     (typeof message === 'string' && /unique constraint failed/i.test(message))
   );
-}
-
-function runWithBusyRetry<T>(label: string, task: () => T): T {
-  const maxRetries = parseBusyTimeoutMs(process.env.SQLITE_INIT_RETRY_COUNT, 8);
-  const retryDelayMs = parseBusyTimeoutMs(
-    process.env.SQLITE_INIT_RETRY_DELAY_MS,
-    250,
-  );
-
-  for (let attempt = 0; ; attempt += 1) {
-    try {
-      return task();
-    } catch (error) {
-      if (!isSqliteBusyError(error) || attempt >= maxRetries) {
-        throw error;
-      }
-
-      console.warn(
-        `${label} 遇到数据库忙锁，正在重试（${attempt + 1}/${maxRetries}）...`,
-      );
-      sleepSync(retryDelayMs * (attempt + 1));
-    }
-  }
 }
 
 type PlaybackWatchTotalsRow = {
@@ -449,8 +383,10 @@ export class D1Storage implements IStorage {
 
   private stmt(sql: string) {
     return {
-      get: <T = Record<string, unknown>>(...params: unknown[]) => this.d1.get<T>(sql, ...params),
-      all: <T = Record<string, unknown>>(...params: unknown[]) => this.d1.all<T>(sql, ...params),
+      get: <T = Record<string, unknown>>(...params: unknown[]) =>
+        this.d1.get<T>(sql, ...params),
+      all: <T = Record<string, unknown>>(...params: unknown[]) =>
+        this.d1.all<T>(sql, ...params),
       run: (...params: unknown[]) => this.d1.run(sql, ...params),
     };
   }
@@ -466,12 +402,12 @@ export class D1Storage implements IStorage {
   async getWatchLevel(userName: string): Promise<WatchLevelResponse> {
     const username = normalizeUsername(userName);
     const row = (await this.d1.get(
-      "SELECT counted_ms FROM user_watch_totals WHERE username = ?",
+      'SELECT counted_ms FROM user_watch_totals WHERE username = ?',
       username,
     )) as { counted_ms: number } | undefined;
     const countedMs = row?.counted_ms ?? 0;
     const events = (await this.d1.all(
-      "SELECT * FROM user_level_events WHERE username = ? ORDER BY level",
+      'SELECT * FROM user_level_events WHERE username = ? ORDER BY level',
       username,
     )) as WatchLevelEventRow[];
     return {
@@ -485,7 +421,7 @@ export class D1Storage implements IStorage {
     return (this.resourceStore ??= new D1ResourceStore(this.d1));
   }
 
-private async addWatchLevel(
+  private async addWatchLevel(
     username: string,
     delta: number,
     session: Pick<
@@ -495,7 +431,10 @@ private async addWatchLevel(
     reachedAt: number,
   ): Promise<WatchLevelUp> {
     if (delta <= 0) return null;
-    const previous = (await this.d1.get('SELECT counted_ms FROM user_watch_totals WHERE username = ?', username)) as { counted_ms: number } | undefined;
+    const previous = (await this.d1.get(
+      'SELECT counted_ms FROM user_watch_totals WHERE username = ?',
+      username,
+    )) as { counted_ms: number } | undefined;
     const before = previous?.counted_ms ?? 0;
     await this.d1
       .prepare(
@@ -512,7 +451,10 @@ private async addWatchLevel(
     return levelUpForDelta(before, delta);
   }
 
-private async insertUserProfile(username: string, nickname?: string): Promise<void> {
+  private async insertUserProfile(
+    username: string,
+    nickname?: string,
+  ): Promise<void> {
     const validated =
       nickname === undefined
         ? null
@@ -536,8 +478,9 @@ private async insertUserProfile(username: string, nickname?: string): Promise<vo
         if (
           validated &&
           (await this.d1.get(
-              'SELECT username FROM user_profiles WHERE nickname_norm = ?',
-              validated.nicknameNorm))
+            'SELECT username FROM user_profiles WHERE nickname_norm = ?',
+            validated.nicknameNorm,
+          ))
         )
           throw new NicknameTakenError();
       }
@@ -722,9 +665,7 @@ private async insertUserProfile(username: string, nickname?: string): Promise<vo
       registerUser: this.stmt(
         'INSERT INTO users (username, password, password_set) VALUES (?, ?, ?)',
       ),
-      getPassword: this.stmt(
-        'SELECT password FROM users WHERE username = ?',
-      ),
+      getPassword: this.stmt('SELECT password FROM users WHERE username = ?'),
       updatePassword: this.stmt(
         'UPDATE users SET password = ? WHERE username = ?',
       ),
@@ -904,7 +845,6 @@ private async insertUserProfile(username: string, nickname?: string): Promise<vo
     };
   }
 
-
   private async checkpointWal(): Promise<void> {
     try {
       this.d1.pragma('wal_checkpoint(TRUNCATE)');
@@ -920,8 +860,11 @@ private async insertUserProfile(username: string, nickname?: string): Promise<vo
     return this.readPlayRecord(normalizeUsername(userName), key);
   }
 
-  private async readPlayRecord(username: string, key: string): Promise<PlayRecord | null> {
-    const row = await this.stmts.getPlayRecord.get(username, key) as
+  private async readPlayRecord(
+    username: string,
+    key: string,
+  ): Promise<PlayRecord | null> {
+    const row = (await this.stmts.getPlayRecord.get(username, key)) as
       | { record_json: string }
       | undefined;
     return parseJsonValue<PlayRecord>(row?.record_json);
@@ -932,9 +875,14 @@ private async insertUserProfile(username: string, nickname?: string): Promise<vo
     offset: number,
     limit: number,
   ) {
-    return (await this.d1.all(`SELECT record_key, json_extract(record_json, '$.title') AS title,
+    return (await this.d1.all(
+      `SELECT record_key, json_extract(record_json, '$.title') AS title,
         json_extract(record_json, '$.year') AS year FROM play_records WHERE username = ?
-        ORDER BY CAST(json_extract(record_json, '$.save_time') AS REAL) DESC, record_key DESC LIMIT ? OFFSET ?`, username, limit, offset)) as PlayRecordTitleRow[];
+        ORDER BY CAST(json_extract(record_json, '$.save_time') AS REAL) DESC, record_key DESC LIMIT ? OFFSET ?`,
+      username,
+      limit,
+      offset,
+    )) as PlayRecordTitleRow[];
   }
 
   async getLatestPlayRecordByTitle(
@@ -969,31 +917,35 @@ private async insertUserProfile(username: string, nickname?: string): Promise<vo
     if (!keepRecord || !keys.length) return [];
 
     // 两个去重请求不能各自删掉对方要保留的记录。
-    return this.d1
-      .transaction(async () => {
-        const current = await this.readPlayRecord(username, keepKey);
-        if (
-          !current ||
-          current.title !== keepRecord.title ||
-          current.year !== keepRecord.year
-        )
-          return [];
-        const loaded = new Map<string, PlayRecord | null>();
-        for (const k of keys) {
-          loaded.set(k, await this.readPlayRecord(username, k));
-        }
-        const { deletedKeys, updatedRecord } = prepareDuplicatePlayRecordMerge(
+    return this.d1.transaction(async () => {
+      const current = await this.readPlayRecord(username, keepKey);
+      if (
+        !current ||
+        current.title !== keepRecord.title ||
+        current.year !== keepRecord.year
+      )
+        return [];
+      const loaded = new Map<string, PlayRecord | null>();
+      for (const k of keys) {
+        loaded.set(k, await this.readPlayRecord(username, k));
+      }
+      const { deletedKeys, updatedRecord } = prepareDuplicatePlayRecordMerge(
+        keepKey,
+        current,
+        keys,
+        (key) => loaded.get(key) ?? null,
+      );
+      if (updatedRecord) {
+        await this.d1.run(
+          'UPDATE play_records SET record_json = ? WHERE username = ? AND record_key = ?',
+          JSON.stringify(updatedRecord),
+          username,
           keepKey,
-          current,
-          keys,
-          (key) => loaded.get(key) ?? null,
         );
-        if (updatedRecord) {
-          (await this.d1.run('UPDATE play_records SET record_json = ? WHERE username = ? AND record_key = ?', JSON.stringify(updatedRecord), username, keepKey));
-        }
-        this.deletePlayRecordKeys(username, deletedKeys);
-        return deletedKeys;
-      })();
+      }
+      this.deletePlayRecordKeys(username, deletedKeys);
+      return deletedKeys;
+    })();
   }
 
   async getPlayRecordsByKeys(
@@ -1002,7 +954,11 @@ private async insertUserProfile(username: string, nickname?: string): Promise<vo
   ): Promise<Record<string, PlayRecord>> {
     const uniqueKeys = [...new Set(keys)];
     if (!uniqueKeys.length) return {};
-    const rows = (await this.d1.all(`SELECT record_key, record_json FROM play_records WHERE username = ? AND record_key IN (${uniqueKeys.map(() => '?').join(', ')})`, normalizeUsername(userName), ...uniqueKeys)) as {
+    const rows = (await this.d1.all(
+      `SELECT record_key, record_json FROM play_records WHERE username = ? AND record_key IN (${uniqueKeys.map(() => '?').join(', ')})`,
+      normalizeUsername(userName),
+      ...uniqueKeys,
+    )) as {
       record_key: string;
       record_json: string;
     }[];
@@ -1018,10 +974,10 @@ private async insertUserProfile(username: string, nickname?: string): Promise<vo
     userName: string,
     key: string,
   ): Promise<string | null> {
-    const row = await this.stmts.getPlayRecord.get(
+    const row = (await this.stmts.getPlayRecord.get(
       normalizeUsername(userName),
       key,
-    ) as { record_json: string } | undefined;
+    )) as { record_json: string } | undefined;
     return row?.record_json ?? null;
   }
 
@@ -1042,7 +998,12 @@ private async insertUserProfile(username: string, nickname?: string): Promise<vo
   ): Promise<boolean> {
     const username = normalizeUsername(userName);
     if (snapshot === null) {
-      const result = (await this.d1.run('INSERT INTO play_records (username, record_key, record_json) VALUES (?, ?, ?) ON CONFLICT(username, record_key) DO NOTHING', username, key, JSON.stringify(record)));
+      const result = await this.d1.run(
+        'INSERT INTO play_records (username, record_key, record_json) VALUES (?, ?, ?) ON CONFLICT(username, record_key) DO NOTHING',
+        username,
+        key,
+        JSON.stringify(record),
+      );
       return result.changes > 0;
     }
     const result = await this.stmts.setPlayRecordIfUnchanged.run(
@@ -1061,9 +1022,17 @@ private async insertUserProfile(username: string, nickname?: string): Promise<vo
     const username = normalizeUsername(userName);
     const entries = Object.entries(records);
     if (entries.length === 0) return;
-    const save = this.d1.transaction(async (targetUser: string, targetEntries: Array<[string, PlayRecord]>) => {
+    const save = this.d1.transaction(
+      async (
+        targetUser: string,
+        targetEntries: Array<[string, PlayRecord]>,
+      ) => {
         for (const [key, record] of targetEntries) {
-          await this.stmts.setPlayRecord.run(targetUser, key, JSON.stringify(record));
+          await this.stmts.setPlayRecord.run(
+            targetUser,
+            key,
+            JSON.stringify(record),
+          );
         }
       },
     );
@@ -1074,7 +1043,7 @@ private async insertUserProfile(username: string, nickname?: string): Promise<vo
     userName: string,
   ): Promise<{ [key: string]: PlayRecord }> {
     const username = normalizeUsername(userName);
-    const rows = await this.stmts.getAllPlayRecords.all(username) as {
+    const rows = (await this.stmts.getAllPlayRecords.all(username)) as {
       record_key: string;
       record_json: string;
     }[];
@@ -1144,12 +1113,19 @@ private async insertUserProfile(username: string, nickname?: string): Promise<vo
       const cutoff = Date.now() - SHELVED_PLAY_RECORD_AGE_MS;
       const saveTime = SQLITE_TRACKING_DIALECT.jsonTimestamp('save_time');
       const hasCursor = cursorTime !== undefined && !!cursorKey;
-      const rows = (await this.d1.all(`SELECT record_key, record_json FROM play_records
+      const rows = (await this.d1.all(
+        `SELECT record_key, record_json FROM play_records
         WHERE username = ? AND ${where}${hasCursor ? ` AND (${saveTime} < ? OR (${saveTime} = ? AND record_key < ?))` : ''}
-        ORDER BY ${saveTime} DESC, record_key DESC LIMIT ?`, ...(hasCursor
-            ? [username, cutoff, cursorTime, cursorTime, cursorKey, limit + 1]
-            : [username, cutoff, limit + 1]))) as { record_key: string; record_json: string }[];
-      const count = (await this.d1.get(`SELECT COUNT(*) AS count FROM play_records WHERE username = ? AND ${where}`, username, cutoff)) as { count: number };
+        ORDER BY ${saveTime} DESC, record_key DESC LIMIT ?`,
+        ...(hasCursor
+          ? [username, cutoff, cursorTime, cursorTime, cursorKey, limit + 1]
+          : [username, cutoff, limit + 1]),
+      )) as { record_key: string; record_json: string }[];
+      const count = (await this.d1.get(
+        `SELECT COUNT(*) AS count FROM play_records WHERE username = ? AND ${where}`,
+        username,
+        cutoff,
+      )) as { count: number };
       return buildPlayRecordPage(rows, count.count, limit);
     }
     const pageStatement =
@@ -1189,9 +1165,12 @@ private async insertUserProfile(username: string, nickname?: string): Promise<vo
   ): Promise<PlayRecordPage> {
     const username = normalizeUsername(userName);
     if (limit === 1 && cursorTime === undefined) {
-      const rows = (await this.d1.all(`SELECT record_key, record_json, COUNT(*) OVER () AS total
+      const rows = (await this.d1.all(
+        `SELECT record_key, record_json, COUNT(*) OVER () AS total
         FROM play_records WHERE username = ? AND ${SQLITE_UNREAD_TRACKING_WHERE}
-        ORDER BY ${SQLITE_TRACKING_CREATED_AT} DESC, record_key DESC LIMIT 2`, username)) as Array<{
+        ORDER BY ${SQLITE_TRACKING_CREATED_AT} DESC, record_key DESC LIMIT 2`,
+        username,
+      )) as Array<{
         record_key: string;
         record_json: string;
         total: number;
@@ -1211,11 +1190,14 @@ private async insertUserProfile(username: string, nickname?: string): Promise<vo
             cursorKey,
             limit + 1,
           )
-        : await this.stmts.getUnreadTrackingPlayRecordPage.all(username, limit + 1)
+        : await this.stmts.getUnreadTrackingPlayRecordPage.all(
+            username,
+            limit + 1,
+          )
     ) as Array<{ record_key: string; record_json: string }>;
-    const countRow = await this.stmts.countUnreadTrackingPlayRecords.get(
+    const countRow = (await this.stmts.countUnreadTrackingPlayRecords.get(
       username,
-    ) as { count: number };
+    )) as { count: number };
     return buildTrackingPlayRecordPage(rows, countRow.count, limit);
   }
 
@@ -1228,10 +1210,17 @@ private async insertUserProfile(username: string, nickname?: string): Promise<vo
     this.deletePlayRecordKeys(normalizeUsername(userName), keys);
   }
 
-  private async deletePlayRecordKeys(username: string, keys: string[]): Promise<void> {
+  private async deletePlayRecordKeys(
+    username: string,
+    keys: string[],
+  ): Promise<void> {
     if (keys.length === 0) return;
     const uniqueKeys = [...new Set(keys)];
-    (await this.d1.run(`DELETE FROM play_records WHERE username = ? AND record_key IN (${uniqueKeys.map(() => '?').join(', ')})`, username, ...uniqueKeys));
+    await this.d1.run(
+      `DELETE FROM play_records WHERE username = ? AND record_key IN (${uniqueKeys.map(() => '?').join(', ')})`,
+      username,
+      ...uniqueKeys,
+    );
   }
 
   async deleteAllPlayRecords(userName: string): Promise<void> {
@@ -1270,12 +1259,19 @@ private async insertUserProfile(username: string, nickname?: string): Promise<vo
     key: string,
     episodes: number,
   ): Promise<void> {
-    (await this.d1.run(favoriteReadStatement('sqlite'), episodes, episodes, normalizeUsername(userName), key, episodes));
+    await this.d1.run(
+      favoriteReadStatement('sqlite'),
+      episodes,
+      episodes,
+      normalizeUsername(userName),
+      key,
+      episodes,
+    );
   }
 
   async getFavorite(userName: string, key: string): Promise<Favorite | null> {
     const username = normalizeUsername(userName);
-    const row = await this.stmts.getFavorite.get(username, key) as
+    const row = (await this.stmts.getFavorite.get(username, key)) as
       | { favorite_json: string }
       | undefined;
     return parseJsonValue<Favorite>(row?.favorite_json);
@@ -1300,9 +1296,12 @@ private async insertUserProfile(username: string, nickname?: string): Promise<vo
     key: string,
     trackingEnabled: boolean,
   ): Promise<Favorite | null> {
-    const row = (await this.d1.get(`${favoriteTrackingStatement('sqlite')} RETURNING favorite_json`, JSON.stringify(trackingEnabled),
-        normalizeUsername(userName),
-        key)) as { favorite_json: string } | undefined;
+    const row = (await this.d1.get(
+      `${favoriteTrackingStatement('sqlite')} RETURNING favorite_json`,
+      JSON.stringify(trackingEnabled),
+      normalizeUsername(userName),
+      key,
+    )) as { favorite_json: string } | undefined;
     return parseJsonValue<Favorite>(row?.favorite_json);
   }
 
@@ -1312,25 +1311,24 @@ private async insertUserProfile(username: string, nickname?: string): Promise<vo
     favorite: Favorite,
   ): Promise<string> {
     const username = normalizeUsername(userName);
-    return this.d1
-      .transaction(async () => {
-        const sql = mergeSelection(username, key, favorite);
-        const rows = (await this.d1.all(sql.sql, ...sql.params)) as {
-          favorite_key: string;
-          favorite_json: string;
-        }[];
-        const merged = mergeFavorite(key, favorite, rows);
-        const json = JSON.stringify(merged.favorite);
-        await this.stmts.setFavorite.run(
-          username,
-          merged.key,
-          json,
-          ...favoriteProjection(merged.key, json),
-        );
-        for (const remove of merged.removeKeys)
-          await this.stmts.deleteFavorite.run(username, remove);
-        return merged.key;
-      })();
+    return this.d1.transaction(async () => {
+      const sql = mergeSelection(username, key, favorite);
+      const rows = (await this.d1.all(sql.sql, ...sql.params)) as {
+        favorite_key: string;
+        favorite_json: string;
+      }[];
+      const merged = mergeFavorite(key, favorite, rows);
+      const json = JSON.stringify(merged.favorite);
+      await this.stmts.setFavorite.run(
+        username,
+        merged.key,
+        json,
+        ...favoriteProjection(merged.key, json),
+      );
+      for (const remove of merged.removeKeys)
+        await this.stmts.deleteFavorite.run(username, remove);
+      return merged.key;
+    })();
   }
 
   async batchFavorites(
@@ -1339,27 +1337,26 @@ private async insertUserProfile(username: string, nickname?: string): Promise<vo
   ): Promise<{ affected: number }> {
     const username = normalizeUsername(userName);
     const sql = batchSelection('sqlite', username, input);
-    return this.d1
-      .transaction(async () => {
-        const rows = (await this.d1.all(sql.sql, ...sql.params)) as LibraryRow[];
-        const now = Date.now();
-        for (const row of rows) {
-          if (input.action === 'remove')
-            await this.stmts.deleteFavorite.run(username, row.favorite_key);
-          else {
-            const json = JSON.stringify(
-              applyFavoriteStatus(JSON.parse(row.favorite_json), input, now),
-            );
-            await this.stmts.setFavorite.run(
-              username,
-              row.favorite_key,
-              json,
-              ...favoriteProjection(row.favorite_key, json),
-            );
-          }
+    return this.d1.transaction(async () => {
+      const rows = (await this.d1.all(sql.sql, ...sql.params)) as LibraryRow[];
+      const now = Date.now();
+      for (const row of rows) {
+        if (input.action === 'remove')
+          await this.stmts.deleteFavorite.run(username, row.favorite_key);
+        else {
+          const json = JSON.stringify(
+            applyFavoriteStatus(JSON.parse(row.favorite_json), input, now),
+          );
+          await this.stmts.setFavorite.run(
+            username,
+            row.favorite_key,
+            json,
+            ...favoriteProjection(row.favorite_key, json),
+          );
         }
-        return { affected: rows.length };
-      })();
+      }
+      return { affected: rows.length };
+    })();
   }
 
   async getFavoriteForWork(userName: string, work: FavoriteWorkQuery) {
@@ -1391,7 +1388,7 @@ private async insertUserProfile(username: string, nickname?: string): Promise<vo
     userName: string,
   ): Promise<{ [key: string]: Favorite }> {
     const username = normalizeUsername(userName);
-    const rows = await this.stmts.getAllFavorites.all(username) as {
+    const rows = (await this.stmts.getAllFavorites.all(username)) as {
       favorite_key: string;
       favorite_json: string;
     }[];
@@ -1440,8 +1437,14 @@ private async insertUserProfile(username: string, nickname?: string): Promise<vo
     const username = normalizeUsername(userName);
     const sql = libraryStatements('sqlite', username, query);
     return this.d1.transaction(async () => {
-      const counts = (await this.d1.get(sql.counts, ...sql.countParams)) as LibraryCountsRow;
-      const rows = (await this.d1.all(sql.page, ...sql.pageParams)) as LibraryRow[];
+      const counts = (await this.d1.get(
+        sql.counts,
+        ...sql.countParams,
+      )) as LibraryCountsRow;
+      const rows = (await this.d1.all(
+        sql.page,
+        ...sql.pageParams,
+      )) as LibraryRow[];
       return buildLibraryPage(username, query, rows, counts);
     })();
   }
@@ -1457,19 +1460,18 @@ private async insertUserProfile(username: string, nickname?: string): Promise<vo
   }
 
   private async runListPlan<T>(plan: ListPlan<T>): Promise<T> {
-    return this.d1
-      .transaction(async () => {
-        let step = plan.next();
-        while (!step.done) {
-          const { sql, params } = step.value;
-          const query = this.d1.prepare(sql);
-          const rows = query.reader
-            ? ((await query.all(...params)) as ListRow[])
-            : (await query.run(...params), []);
-          step = plan.next(rows);
-        }
-        return step.value;
-      })();
+    return this.d1.transaction(async () => {
+      let step = plan.next();
+      while (!step.done) {
+        const { sql, params } = step.value;
+        const query = this.d1.prepare(sql);
+        const rows = query.reader
+          ? ((await query.all(...params)) as ListRow[])
+          : (await query.run(...params), []);
+        step = plan.next(rows);
+      }
+      return step.value;
+    })();
   }
   async getAnnualActivity(
     ...args: Parameters<IStorage['getAnnualActivity']>
@@ -1537,7 +1539,11 @@ private async insertUserProfile(username: string, nickname?: string): Promise<vo
     userName: string,
   ): ReturnType<IStorage['getTrackingCalendarItems']> {
     const username = normalizeUsername(userName);
-    const rows = (await this.d1.all(trackingCalendarSql('sqlite'), username, username)) as TrackingCalendarRow[];
+    const rows = (await this.d1.all(
+      trackingCalendarSql('sqlite'),
+      username,
+      username,
+    )) as TrackingCalendarRow[];
     return trackingCalendarItems(rows as TrackingCalendarRow[]);
   }
 
@@ -1775,18 +1781,20 @@ private async insertUserProfile(username: string, nickname?: string): Promise<vo
   }
 
   private async runNoticeMutation(mutation: NoticeMutation): Promise<number> {
-    return this.d1
-      .transaction(async () => {
-        let step = mutation.next();
-        while (!step.done) {
-          const statement = step.value;
-          const rows = statement.read
-            ? ((await this.d1.all(statement.sql, ...statement.params)) as Record<string, unknown>[])
-            : ((await this.d1.run(statement.sql, ...statement.params)), []);
-          step = mutation.next(rows);
-        }
-        return step.value;
-      })();
+    return this.d1.transaction(async () => {
+      let step = mutation.next();
+      while (!step.done) {
+        const statement = step.value;
+        const rows = statement.read
+          ? ((await this.d1.all(statement.sql, ...statement.params)) as Record<
+              string,
+              unknown
+            >[])
+          : (await this.d1.run(statement.sql, ...statement.params), []);
+        step = mutation.next(rows);
+      }
+      return step.value;
+    })();
   }
 
   private get notices() {
@@ -1809,7 +1817,12 @@ private async insertUserProfile(username: string, nickname?: string): Promise<vo
     return this.notices.count(...args);
   }
   async purgeUserNotices(before: number): Promise<number> {
-    return (await this.d1.run('DELETE FROM user_notice_events WHERE created_at <= ?', before)).changes;
+    return (
+      await this.d1.run(
+        'DELETE FROM user_notice_events WHERE created_at <= ?',
+        before,
+      )
+    ).changes;
   }
 
   async deleteReviewReply(
@@ -1887,26 +1900,38 @@ private async insertUserProfile(username: string, nickname?: string): Promise<vo
   }
 
   async addUserDanmaku(item: StoredUserDanmaku): Promise<void> {
-    (await this.d1.run(USER_DANMAKU_INSERT, ...userDanmakuValues(item)));
+    await this.d1.run(USER_DANMAKU_INSERT, ...userDanmakuValues(item));
   }
   async getUserDanmaku(
     episodeKey: string,
     limit: number,
   ): Promise<StoredUserDanmaku[]> {
     return (
-      (await this.d1.all(`SELECT ${USER_DANMAKU_PROJECTION} FROM user_danmaku WHERE episode_key = ? ORDER BY created_at DESC, id DESC LIMIT ?`, episodeKey, limit)) as StoredUserDanmaku[]
+      (await this.d1.all(
+        `SELECT ${USER_DANMAKU_PROJECTION} FROM user_danmaku WHERE episode_key = ? ORDER BY created_at DESC, id DESC LIMIT ?`,
+        episodeKey,
+        limit,
+      )) as StoredUserDanmaku[]
     ).map(storedUserDanmaku);
   }
   async getAllUserDanmaku(username: string): Promise<StoredUserDanmaku[]> {
     return (
-      (await this.d1.all(`SELECT ${USER_DANMAKU_PROJECTION} FROM user_danmaku WHERE username = ? ORDER BY created_at DESC, id DESC`, normalizeUsername(username))) as StoredUserDanmaku[]
+      (await this.d1.all(
+        `SELECT ${USER_DANMAKU_PROJECTION} FROM user_danmaku WHERE username = ? ORDER BY created_at DESC, id DESC`,
+        normalizeUsername(username),
+      )) as StoredUserDanmaku[]
     ).map(storedUserDanmaku);
   }
   async deleteUserDanmaku(id: string, username?: string): Promise<boolean> {
     return (
-      (await this.d1.run(`DELETE FROM user_danmaku WHERE id = ?${username === undefined ? '' : ' AND username = ?'}`, ...(username === undefined
+      (
+        await this.d1.run(
+          `DELETE FROM user_danmaku WHERE id = ?${username === undefined ? '' : ' AND username = ?'}`,
+          ...(username === undefined
             ? [id]
-            : [id, normalizeUsername(username)]))).changes > 0
+            : [id, normalizeUsername(username)]),
+        )
+      ).changes > 0
     );
   }
   async getUserDanmakuPage(
@@ -1929,7 +1954,13 @@ private async insertUserProfile(username: string, nickname?: string): Promise<vo
     const username = normalizeUsername(userName);
     const row = (
       year
-        ? await this.stmts.getVideoReview.get(username, titleNorm, year, year, year)
+        ? await this.stmts.getVideoReview.get(
+            username,
+            titleNorm,
+            year,
+            year,
+            year,
+          )
         : await this.stmts.getLatestVideoReview.get(username, titleNorm)
     ) as VideoReviewRow | undefined;
     return row ? (JSON.parse(row.review_json) as VideoReview) : null;
@@ -2014,9 +2045,9 @@ private async insertUserProfile(username: string, nickname?: string): Promise<vo
   }
 
   async getAllVideoReviews(userName: string): Promise<VideoReview[]> {
-    const rows = await this.stmts.getAllVideoReviews.all(
+    const rows = (await this.stmts.getAllVideoReviews.all(
       normalizeUsername(userName),
-    ) as VideoReviewRow[];
+    )) as VideoReviewRow[];
     return rows.map((row) => JSON.parse(row.review_json) as VideoReview);
   }
 
@@ -2026,21 +2057,26 @@ private async insertUserProfile(username: string, nickname?: string): Promise<vo
     viewer = '',
   ): Promise<WorkReviewSummary> {
     const result = await this.d1.transaction(async () => {
-      const summary = await this.stmts.getVideoReviewSummary.get(
+      const summary = (await this.stmts.getVideoReviewSummary.get(
         titleNorm,
         year,
         year,
-      ) as { average: number | null; count: number };
-      const rows = await this.stmts.getPublicVideoReviewsForWork.all(
+      )) as { average: number | null; count: number };
+      const rows = (await this.stmts.getPublicVideoReviewsForWork.all(
         titleNorm,
         year,
         year,
-      ) as VideoReviewRow[];
+      )) as VideoReviewRow[];
       return {
         average: summary.average,
         count: summary.count,
         rows,
-        distribution: (await this.d1.all(REVIEW_SQL.distribution, titleNorm, year, year)) as { bucket: number; count: number }[],
+        distribution: (await this.d1.all(
+          REVIEW_SQL.distribution,
+          titleNorm,
+          year,
+          year,
+        )) as { bucket: number; count: number }[],
       };
     })();
     const distribution = Array<number>(10).fill(0);
@@ -2062,48 +2098,71 @@ private async insertUserProfile(username: string, nickname?: string): Promise<vo
     cursor?: string,
     q?: string,
   ): Promise<AdminVideoReviewPage> {
-    const rows = await this.stmts.getPublicVideoReviewPage.all(
+    const rows = (await this.stmts.getPublicVideoReviewPage.all(
       ...reviewPageParams(cursor, q),
-    ) as VideoReviewRow[];
+    )) as VideoReviewRow[];
     return reviewPage(await this.social.enrichReviews(rows));
   }
 
   async getOAuthIdentity(id: string) {
     return readOAuthIdentity(
-      (await this.d1.get("SELECT * FROM oauth_identities WHERE provider = 'linuxdo' AND provider_user_id = ?", id)) as Record<string, unknown> | undefined,
+      (await this.d1.get(
+        "SELECT * FROM oauth_identities WHERE provider = 'linuxdo' AND provider_user_id = ?",
+        id,
+      )) as Record<string, unknown> | undefined,
     );
   }
   async getUserOAuthIdentity(username: string) {
     return readOAuthIdentity(
-      (await this.d1.get("SELECT * FROM oauth_identities WHERE provider = 'linuxdo' AND username = ?", normalizeUsername(username))) as
-        | Record<string, unknown>
-        | undefined,
+      (await this.d1.get(
+        "SELECT * FROM oauth_identities WHERE provider = 'linuxdo' AND username = ?",
+        normalizeUsername(username),
+      )) as Record<string, unknown> | undefined,
     );
   }
   async bindOAuthIdentity(identity: OAuthIdentity): Promise<OAuthBindResult> {
     const username = normalizeUsername(identity.username);
     return this.d1.transaction(async () => {
-      if (!await this.stmts.checkUserExist.get(username)) return 'user_missing';
+      if (!(await this.stmts.checkUserExist.get(username)))
+        return 'user_missing';
       const existing = readOAuthIdentity(
-        (await this.d1.get("SELECT * FROM oauth_identities WHERE provider = 'linuxdo' AND provider_user_id = ?", identity.providerUserId)) as Record<string, unknown> | undefined,
+        (await this.d1.get(
+          "SELECT * FROM oauth_identities WHERE provider = 'linuxdo' AND provider_user_id = ?",
+          identity.providerUserId,
+        )) as Record<string, unknown> | undefined,
       );
       if (existing)
         return existing.username === username ? 'bound' : 'identity_taken';
       if (
-        (await this.d1.get("SELECT 1 FROM oauth_identities WHERE provider = 'linuxdo' AND username = ?", username))
+        await this.d1.get(
+          "SELECT 1 FROM oauth_identities WHERE provider = 'linuxdo' AND username = ?",
+          username,
+        )
       )
         return 'user_bound';
-      (await this.d1.run(OAUTH_INSERT, ...oauthIdentityParams({ ...identity, username, autoCreated: false })));
+      await this.d1.run(
+        OAUTH_INSERT,
+        ...oauthIdentityParams({ ...identity, username, autoCreated: false }),
+      );
       return 'bound';
     })();
   }
   async unbindOAuthIdentity(username: string): Promise<boolean> {
     return (
-      (await this.d1.run("DELETE FROM oauth_identities WHERE provider = 'linuxdo' AND username = ? AND auto_created = 0", normalizeUsername(username))).changes > 0
+      (
+        await this.d1.run(
+          "DELETE FROM oauth_identities WHERE provider = 'linuxdo' AND username = ? AND auto_created = 0",
+          normalizeUsername(username),
+        )
+      ).changes > 0
     );
   }
   async updateOAuthProviderUsername(id: string, name: string): Promise<void> {
-    (await this.d1.run("UPDATE oauth_identities SET provider_username = ? WHERE provider = 'linuxdo' AND provider_user_id = ?", name, id));
+    await this.d1.run(
+      "UPDATE oauth_identities SET provider_username = ? WHERE provider = 'linuxdo' AND provider_user_id = ?",
+      name,
+      id,
+    );
   }
 
   async registerUser(
@@ -2149,16 +2208,28 @@ private async insertUserProfile(username: string, nickname?: string): Promise<vo
   ): Promise<void> {
     this.d1.transaction(async () => {
       // 第三方自动建号写入的是随机密码，记为未设密，允许用户免旧密码首次设置
-      await this.stmts.registerUser.run(username, hashedPassword, identity ? 0 : 1);
+      await this.stmts.registerUser.run(
+        username,
+        hashedPassword,
+        identity ? 0 : 1,
+      );
       if (identity)
-        (await this.d1.run(OAUTH_INSERT, ...oauthIdentityParams({
+        await this.d1.run(
+          OAUTH_INSERT,
+          ...oauthIdentityParams({
             ...identity,
             username,
             autoCreated: true,
-          })));
+          }),
+        );
       await this.stmts.recordUserLogin.run(username, now);
       if (inviteCode)
-        (await this.d1.run('INSERT INTO invite_code_redemptions (username, code, redeemed_at) VALUES (?, ?, ?)', username, inviteCode, now));
+        await this.d1.run(
+          'INSERT INTO invite_code_redemptions (username, code, redeemed_at) VALUES (?, ?, ?)',
+          username,
+          inviteCode,
+          now,
+        );
       await this.insertUserProfile(username, nickname);
       new D1UserAccess(this.d1).put({
         username,
@@ -2170,7 +2241,7 @@ private async insertUserProfile(username: string, nickname?: string): Promise<vo
 
   async verifyUser(userName: string, password: string): Promise<boolean> {
     const username = normalizeUsername(userName);
-    const row = await this.stmts.getPassword.get(username) as
+    const row = (await this.stmts.getPassword.get(username)) as
       | { password: string }
       | undefined;
     if (!row) return false;
@@ -2189,7 +2260,10 @@ private async insertUserProfile(username: string, nickname?: string): Promise<vo
   }
 
   async isPasswordSet(userName: string): Promise<boolean> {
-    const row = (await this.d1.get('SELECT password_set FROM users WHERE username = ?', normalizeUsername(userName))) as { password_set: number } | undefined;
+    const row = (await this.d1.get(
+      'SELECT password_set FROM users WHERE username = ?',
+      normalizeUsername(userName),
+    )) as { password_set: number } | undefined;
     return Boolean(row?.password_set);
   }
 
@@ -2201,7 +2275,10 @@ private async insertUserProfile(username: string, nickname?: string): Promise<vo
   ): Promise<boolean> {
     const username = normalizeUsername(userName);
     const hashed = await hashPassword(newPassword);
-    const old = (await this.d1.get('SELECT password, password_set FROM users WHERE username = ?', username)) as { password: string; password_set: number } | undefined;
+    const old = (await this.d1.get(
+      'SELECT password, password_set FROM users WHERE username = ?',
+      username,
+    )) as { password: string; password_set: number } | undefined;
     if (!old) return false;
     if (currentPassword !== undefined) {
       if (
@@ -2213,22 +2290,26 @@ private async insertUserProfile(username: string, nickname?: string): Promise<vo
     }
     if (admin && (await verifyPassword(newPassword, old.password)).match)
       return true;
-    this.d1
-      .transaction(async () => {
-        const result = (await this.d1.run('UPDATE users SET password = ?, password_set = 1 WHERE username = ? AND password = ?', hashed, username, old.password));
-        if (!result.changes) throw new Error('密码已变化，请重试');
-        if (admin) {
-          const event = noticeInsert(
-            'sqlite',
-            username,
-            `password:${old.password}`,
-            'account-change',
-            'password-changed',
-            {},
-          );
-          (await this.d1.run(event.sql, ...event.params));
-        }
-      })();
+    this.d1.transaction(async () => {
+      const result = await this.d1.run(
+        'UPDATE users SET password = ?, password_set = 1 WHERE username = ? AND password = ?',
+        hashed,
+        username,
+        old.password,
+      );
+      if (!result.changes) throw new Error('密码已变化，请重试');
+      if (admin) {
+        const event = noticeInsert(
+          'sqlite',
+          username,
+          `password:${old.password}`,
+          'account-change',
+          'password-changed',
+          {},
+        );
+        await this.d1.run(event.sql, ...event.params);
+      }
+    })();
     return true;
   }
 
@@ -2281,7 +2362,7 @@ private async insertUserProfile(username: string, nickname?: string): Promise<vo
       }
       if (guard) {
         const access = await new D1UserAccess(this.d1).get(targetUser);
-        const activity = await this.stmts.getUserLastLogin.get(targetUser) as
+        const activity = (await this.stmts.getUserLastLogin.get(targetUser)) as
           | { last_login_at: number }
           | undefined;
         if (
@@ -2289,44 +2370,122 @@ private async insertUserProfile(username: string, nickname?: string): Promise<vo
           targetUser === normalizeUsername(guard.operatorUsername) ||
           !activity?.last_login_at ||
           activity.last_login_at > guard.before ||
-          !await this.stmts.checkUserExist.get(targetUser)
+          !(await this.stmts.checkUserExist.get(targetUser))
         )
           return false;
       }
       this.runListPlan(new ListPlans('sqlite').deleteUserLikes(targetUser));
-      (await this.d1.run('DELETE FROM user_list_items WHERE list_id IN (SELECT id FROM user_lists WHERE username = ?)', targetUser));
-      (await this.d1.run('DELETE FROM user_lists WHERE username = ?', targetUser));
-      (await this.d1.run('DELETE FROM user_profile_showcase WHERE username = ?', targetUser));
-      (await this.d1.run('DELETE FROM user_profiles WHERE username = ?', targetUser));
-      (await this.d1.run('DELETE FROM user_follows WHERE follower = ? OR followee = ?', targetUser, targetUser));
-      (await this.d1.run('DELETE FROM video_review_likes WHERE author = ? OR liker = ?', targetUser, targetUser));
-      (await this.d1.run('DELETE FROM video_review_reports WHERE author = ? OR reporter = ?', targetUser, targetUser));
-      (await this.d1.run('DELETE FROM user_group_members WHERE username = ?', targetUser));
-      (await this.d1.run('DELETE FROM user_access WHERE username = ?', targetUser));
-      (await this.d1.run('DELETE FROM video_review_reply_reports WHERE reporter = ? OR reply_id IN (SELECT id FROM video_review_replies WHERE author = ? OR username = ?)', targetUser, targetUser, targetUser));
-      (await this.d1.run('DELETE FROM video_review_replies WHERE author = ? OR username = ?', targetUser, targetUser));
-      (await this.d1.run('UPDATE video_review_replies SET reply_to = NULL WHERE reply_to = ?', targetUser));
-      (await this.d1.run('DELETE FROM oauth_identities WHERE username = ?', targetUser));
+      await this.d1.run(
+        'DELETE FROM user_list_items WHERE list_id IN (SELECT id FROM user_lists WHERE username = ?)',
+        targetUser,
+      );
+      await this.d1.run(
+        'DELETE FROM user_lists WHERE username = ?',
+        targetUser,
+      );
+      await this.d1.run(
+        'DELETE FROM user_profile_showcase WHERE username = ?',
+        targetUser,
+      );
+      await this.d1.run(
+        'DELETE FROM user_profiles WHERE username = ?',
+        targetUser,
+      );
+      await this.d1.run(
+        'DELETE FROM user_follows WHERE follower = ? OR followee = ?',
+        targetUser,
+        targetUser,
+      );
+      await this.d1.run(
+        'DELETE FROM video_review_likes WHERE author = ? OR liker = ?',
+        targetUser,
+        targetUser,
+      );
+      await this.d1.run(
+        'DELETE FROM video_review_reports WHERE author = ? OR reporter = ?',
+        targetUser,
+        targetUser,
+      );
+      await this.d1.run(
+        'DELETE FROM user_group_members WHERE username = ?',
+        targetUser,
+      );
+      await this.d1.run(
+        'DELETE FROM user_access WHERE username = ?',
+        targetUser,
+      );
+      await this.d1.run(
+        'DELETE FROM video_review_reply_reports WHERE reporter = ? OR reply_id IN (SELECT id FROM video_review_replies WHERE author = ? OR username = ?)',
+        targetUser,
+        targetUser,
+        targetUser,
+      );
+      await this.d1.run(
+        'DELETE FROM video_review_replies WHERE author = ? OR username = ?',
+        targetUser,
+        targetUser,
+      );
+      await this.d1.run(
+        'UPDATE video_review_replies SET reply_to = NULL WHERE reply_to = ?',
+        targetUser,
+      );
+      await this.d1.run(
+        'DELETE FROM oauth_identities WHERE username = ?',
+        targetUser,
+      );
       await this.stmts.deleteUserRow.run(targetUser);
       await this.stmts.deletePlayRecordsByUser.run(targetUser);
       await this.stmts.deleteFavoritesByUser.run(targetUser);
       await this.stmts.deleteVideoReviewsByUser.run(targetUser);
-      (await this.d1.run('DELETE FROM user_danmaku WHERE username = ?', targetUser));
+      await this.d1.run(
+        'DELETE FROM user_danmaku WHERE username = ?',
+        targetUser,
+      );
       await this.stmts.deleteSearchHistoryByUser.run(targetUser);
       await this.stmts.deleteSkipConfigsByUser.run(targetUser);
-      (await this.d1.run('DELETE FROM playback_watch_buckets WHERE username = ?', targetUser));
-      (await this.d1.run('DELETE FROM watch_history WHERE username = ?', targetUser));
+      await this.d1.run(
+        'DELETE FROM playback_watch_buckets WHERE username = ?',
+        targetUser,
+      );
+      await this.d1.run(
+        'DELETE FROM watch_history WHERE username = ?',
+        targetUser,
+      );
       await this.stmts.deletePlaybackSessionsByUser.run(targetUser);
-      (await this.d1.run('DELETE FROM user_watch_totals WHERE username = ?', targetUser));
-      (await this.d1.run('DELETE FROM user_level_events WHERE username = ?', targetUser));
-      (await this.d1.run('DELETE FROM user_notice_events WHERE recipient_username = ?', targetUser));
-      (await this.d1.run('DELETE FROM time_capsules WHERE username = ?', targetUser));
-      (await this.d1.run('DELETE FROM work_completions WHERE username = ?', targetUser));
+      await this.d1.run(
+        'DELETE FROM user_watch_totals WHERE username = ?',
+        targetUser,
+      );
+      await this.d1.run(
+        'DELETE FROM user_level_events WHERE username = ?',
+        targetUser,
+      );
+      await this.d1.run(
+        'DELETE FROM user_notice_events WHERE recipient_username = ?',
+        targetUser,
+      );
+      await this.d1.run(
+        'DELETE FROM time_capsules WHERE username = ?',
+        targetUser,
+      );
+      await this.d1.run(
+        'DELETE FROM work_completions WHERE username = ?',
+        targetUser,
+      );
       await this.stmts.deleteUserMessageStateByUser.run(targetUser);
-      (await this.d1.run('DELETE FROM user_annual_recaps WHERE username = ?', targetUser));
+      await this.d1.run(
+        'DELETE FROM user_annual_recaps WHERE username = ?',
+        targetUser,
+      );
       await this.stmts.deleteLoginActivityByUser.run(targetUser);
-      (await this.d1.run('DELETE FROM invite_code_redemptions WHERE username = ?', targetUser));
-      (await this.d1.run('DELETE FROM user_danmaku_episodes WHERE username = ?', targetUser));
+      await this.d1.run(
+        'DELETE FROM invite_code_redemptions WHERE username = ?',
+        targetUser,
+      );
+      await this.d1.run(
+        'DELETE FROM user_danmaku_episodes WHERE username = ?',
+        targetUser,
+      );
       await this.stmts.deleteDanmakuEnabledPreferenceByUser.run(targetUser);
       return true;
     });
@@ -2340,19 +2499,24 @@ private async insertUserProfile(username: string, nickname?: string): Promise<vo
 
   async getUserLastLogin(userName: string): Promise<number | null> {
     const username = normalizeUsername(userName);
-    const row = await this.stmts.getUserLastLogin.get(username) as
+    const row = (await this.stmts.getUserLastLogin.get(username)) as
       | { last_login_at: number }
       | undefined;
     return row ? Number(row.last_login_at) : null;
   }
 
   async listAnnouncements(limit: number): Promise<SiteAnnouncement[]> {
-    const rows = (await this.d1.all(ANNOUNCEMENT_LIST_SQL, limit)) as AnnouncementRow[];
+    const rows = (await this.d1.all(
+      ANNOUNCEMENT_LIST_SQL,
+      limit,
+    )) as AnnouncementRow[];
     return rows.map(readAnnouncement);
   }
 
   async countAnnouncements(): Promise<number> {
-    const row = (await this.d1.get('SELECT COUNT(*) AS total FROM announcements')) as { total: number };
+    const row = (await this.d1.get(
+      'SELECT COUNT(*) AS total FROM announcements',
+    )) as { total: number };
     return row.total;
   }
 
@@ -2365,16 +2529,22 @@ private async insertUserProfile(username: string, nickname?: string): Promise<vo
   }
 
   async getAnnouncement(id: string): Promise<SiteAnnouncement | null> {
-    const row = (await this.d1.get('SELECT * FROM announcements WHERE id = ?', id)) as AnnouncementRow | undefined;
+    const row = (await this.d1.get(
+      'SELECT * FROM announcements WHERE id = ?',
+      id,
+    )) as AnnouncementRow | undefined;
     return row ? readAnnouncement(row) : null;
   }
 
   async createAnnouncement(announcement: SiteAnnouncement): Promise<void> {
-    (await this.d1.run(ANNOUNCEMENT_INSERT_SQL, announcement.id,
-        announcement.content,
-        announcement.createdAt,
-        announcement.updatedAt,
-        announcement.publishedAt));
+    await this.d1.run(
+      ANNOUNCEMENT_INSERT_SQL,
+      announcement.id,
+      announcement.content,
+      announcement.createdAt,
+      announcement.updatedAt,
+      announcement.publishedAt,
+    );
   }
 
   async updateAnnouncement(
@@ -2433,7 +2603,7 @@ private async insertUserProfile(username: string, nickname?: string): Promise<vo
 
   async getSearchHistory(userName: string): Promise<string[]> {
     const username = normalizeUsername(userName);
-    const rows = await this.stmts.getSearchHistory.all(username) as {
+    const rows = (await this.stmts.getSearchHistory.all(username)) as {
       keyword: string;
     }[];
     return rows.map((row) => row.keyword);
@@ -2450,7 +2620,10 @@ private async insertUserProfile(username: string, nickname?: string): Promise<vo
       await this.stmts.deleteSearchHistoryKeyword.run(targetUser, kw);
       await this.stmts.updateSearchHistoryIndex.run(targetUser);
       await this.stmts.insertSearchHistory.run(targetUser, kw, 0);
-      await this.stmts.deleteSearchHistoryOverflow.run(targetUser, historyLimit);
+      await this.stmts.deleteSearchHistoryOverflow.run(
+        targetUser,
+        historyLimit,
+      );
     });
     save(username, keyword);
   }
@@ -2470,7 +2643,10 @@ private async insertUserProfile(username: string, nickname?: string): Promise<vo
       const { total } = (await this.d1.get(sql.count, ...sql.countParams)) as {
         total: number;
       };
-      const rows = (await this.d1.all(sql.rows, ...sql.params)) as AdminUserRow[];
+      const rows = (await this.d1.all(
+        sql.rows,
+        ...sql.params,
+      )) as AdminUserRow[];
       return adminUserPage(rows, Number(total), sql.scope, sql.limit);
     })();
   }
@@ -2485,25 +2661,20 @@ private async insertUserProfile(username: string, nickname?: string): Promise<vo
     source: NonNullable<AdminConfig['LiveConfig']>[number],
     count: number,
   ): Promise<void> {
-    this.d1
-      .transaction(async () => {
-        const row = await this.stmts.getAdminConfig.get() as
-          | { config_json: string }
-          | undefined;
-        const config = row
-          ? (JSON.parse(row.config_json) as AdminConfig)
-          : null;
-        const live = config?.LiveConfig?.find(
-          (item) => item.key === source.key,
-        );
-        if (
-          live &&
-          live.url === source.url &&
-          live.ua === source.ua &&
-          live.epg === source.epg
-        )
-          new D1ConfigStateStore(this.d1).setCount(source.key, count);
-      })();
+    this.d1.transaction(async () => {
+      const row = (await this.stmts.getAdminConfig.get()) as
+        | { config_json: string }
+        | undefined;
+      const config = row ? (JSON.parse(row.config_json) as AdminConfig) : null;
+      const live = config?.LiveConfig?.find((item) => item.key === source.key);
+      if (
+        live &&
+        live.url === source.url &&
+        live.ua === source.ua &&
+        live.epg === source.epg
+      )
+        new D1ConfigStateStore(this.d1).setCount(source.key, count);
+    })();
   }
 
   async compareAndSetAdminConfig(
@@ -2511,78 +2682,80 @@ private async insertUserProfile(username: string, nickname?: string): Promise<vo
     config: AdminConfig,
     state?: ConfigStateUpdate,
   ): Promise<boolean> {
-    return this.d1
-      .transaction(async () => {
-        const row = await this.stmts.getAdminConfig.get() as
-          | { config_json: string }
-          | undefined;
-        const current = row ? JSON.parse(row.config_json) : null;
-        if (JSON.stringify(current) !== JSON.stringify(expected)) return false;
-        const stateStore = new D1ConfigStateStore(this.d1);
-        if (
-          state?.subscription &&
-          !sameSubscription(
-            await stateStore.subscription(),
-            state.subscription.expected,
-          )
+    return this.d1.transaction(async () => {
+      const row = (await this.stmts.getAdminConfig.get()) as
+        | { config_json: string }
+        | undefined;
+      const current = row ? JSON.parse(row.config_json) : null;
+      if (JSON.stringify(current) !== JSON.stringify(expected)) return false;
+      const stateStore = new D1ConfigStateStore(this.d1);
+      if (
+        state?.subscription &&
+        !sameSubscription(
+          await stateStore.subscription(),
+          state.subscription.expected,
         )
-          return false;
-        const noticeAccess = new D1UserAccess(this.d1);
-        const noticeUsers = configPermissionsChanged(current, config)
-          ? await noticeAccess.list()
-          : [];
-        const removed = removedAccessReferences(current, config);
-        const access = new D1UserAccess(this.d1);
-        for (const group of removed.groups) await access.removeGroup(group);
-        await access.removeSources(removed.sources);
-        const now = Date.now();
-        const pendingQuery = pendingPermissionNoticesQuery(now);
-        const pending = noticeUsers.length
-          ? pendingPermissionNotices(
-              (await this.d1.all(pendingQuery.sql, ...pendingQuery.params)) as Record<string, unknown>[],
-            )
-          : new Map();
-        const statements = new Map<string, ReturnType<D1Runner['prepare']>>();
-        for (const { username, payload } of configPermissionChanges(
-          noticeUsers,
-          current,
-          config,
-        )) {
-          const write = permissionNoticeWrite(
-            'sqlite',
-            username,
-            payload,
-            pending.get(username),
-            now,
-          );
-          let statement = statements.get(write.sql);
-          if (!statement) {
-            statement = this.d1.prepare(write.sql);
-            statements.set(write.sql, statement);
-          }
-          statement.run(...write.params);
+      )
+        return false;
+      const noticeAccess = new D1UserAccess(this.d1);
+      const noticeUsers = configPermissionsChanged(current, config)
+        ? await noticeAccess.list()
+        : [];
+      const removed = removedAccessReferences(current, config);
+      const access = new D1UserAccess(this.d1);
+      for (const group of removed.groups) await access.removeGroup(group);
+      await access.removeSources(removed.sources);
+      const now = Date.now();
+      const pendingQuery = pendingPermissionNoticesQuery(now);
+      const pending = noticeUsers.length
+        ? pendingPermissionNotices(
+            (await this.d1.all(
+              pendingQuery.sql,
+              ...pendingQuery.params,
+            )) as Record<string, unknown>[],
+          )
+        : new Map();
+      const statements = new Map<string, ReturnType<D1Runner['prepare']>>();
+      for (const { username, payload } of configPermissionChanges(
+        noticeUsers,
+        current,
+        config,
+      )) {
+        const write = permissionNoticeWrite(
+          'sqlite',
+          username,
+          payload,
+          pending.get(username),
+          now,
+        );
+        let statement = statements.get(write.sql);
+        if (!statement) {
+          statement = this.d1.prepare(write.sql);
+          statements.set(write.sql, statement);
         }
-        stateStore.prune(current, config);
-        for (const [key, count] of Object.entries(state?.liveCounts || {})) {
-          if (config.LiveConfig?.some((live) => live.key === key))
-            stateStore.setCount(key, count);
-        }
-        if (state?.subscription)
-          stateStore.saveSubscription(state.subscription.next);
-        if (JSON.stringify(current) !== JSON.stringify(config))
-          await this.stmts.setAdminConfig.run(JSON.stringify(config));
-        return true;
-      })();
+        statement.run(...write.params);
+      }
+      stateStore.prune(current, config);
+      for (const [key, count] of Object.entries(state?.liveCounts || {})) {
+        if (config.LiveConfig?.some((live) => live.key === key))
+          stateStore.setCount(key, count);
+      }
+      if (state?.subscription)
+        stateStore.saveSubscription(state.subscription.next);
+      if (JSON.stringify(current) !== JSON.stringify(config))
+        await this.stmts.setAdminConfig.run(JSON.stringify(config));
+      return true;
+    })();
   }
 
   async getAllUsers(): Promise<string[]> {
-    const rows = await this.stmts.getAllUsers.all() as { username: string }[];
+    const rows = (await this.stmts.getAllUsers.all()) as { username: string }[];
     return [...new Set(rows.map((row) => normalizeUsername(row.username)))];
   }
 
   async getUserMessageState(userName: string): Promise<UserMessageState> {
     const username = normalizeUsername(userName);
-    const row = await this.stmts.getUserMessageState.get(username) as
+    const row = (await this.stmts.getUserMessageState.get(username)) as
       | { state_json: string }
       | undefined;
     return parseJsonValue<UserMessageState>(row?.state_json) || {};
@@ -2593,18 +2766,17 @@ private async insertUserProfile(username: string, nickname?: string): Promise<vo
     update: UserMessageStateUpdate,
   ): Promise<UserMessageState> {
     const username = normalizeUsername(userName);
-    return this.d1
-      .transaction(async () => {
-        const row = await this.stmts.getUserMessageState.get(username) as
-          | { state_json: string }
-          | undefined;
-        const next = mergeUserMessageState(
-          parseJsonValue<UserMessageState>(row?.state_json) || {},
-          update,
-        );
-        await this.stmts.setUserMessageState.run(username, JSON.stringify(next));
-        return next;
-      })();
+    return this.d1.transaction(async () => {
+      const row = (await this.stmts.getUserMessageState.get(username)) as
+        | { state_json: string }
+        | undefined;
+      const next = mergeUserMessageState(
+        parseJsonValue<UserMessageState>(row?.state_json) || {},
+        update,
+      );
+      await this.stmts.setUserMessageState.run(username, JSON.stringify(next));
+      return next;
+    })();
   }
 
   async setUserMessageState(
@@ -2616,7 +2788,7 @@ private async insertUserProfile(username: string, nickname?: string): Promise<vo
   }
 
   async getAdminConfig(): Promise<AdminConfig | null> {
-    const row = await this.stmts.getAdminConfig.get() as
+    const row = (await this.stmts.getAdminConfig.get()) as
       | { config_json: string }
       | undefined;
     if (!row) {
@@ -2640,7 +2812,7 @@ private async insertUserProfile(username: string, nickname?: string): Promise<vo
   ): Promise<SkipConfig | null> {
     const username = normalizeUsername(userName);
     const key = `${source}+${id}`;
-    const row = await this.stmts.getSkipConfig.get(username, key) as
+    const row = (await this.stmts.getSkipConfig.get(username, key)) as
       | { config_json: string }
       | undefined;
     return parseJsonValue<SkipConfig>(row?.config_json);
@@ -2671,7 +2843,7 @@ private async insertUserProfile(username: string, nickname?: string): Promise<vo
     userName: string,
   ): Promise<{ [key: string]: SkipConfig }> {
     const username = normalizeUsername(userName);
-    const rows = await this.stmts.getAllSkipConfigs.all(username) as {
+    const rows = (await this.stmts.getAllSkipConfigs.all(username)) as {
       config_key: string;
       config_json: string;
     }[];
@@ -2691,9 +2863,10 @@ private async insertUserProfile(username: string, nickname?: string): Promise<vo
     scopeKey: string,
   ): Promise<number | null> {
     const username = normalizeUsername(userName);
-    const row = await this.stmts.getDanmakuEpisodeId.get(username, scopeKey) as
-      | { episode_id: number }
-      | undefined;
+    const row = (await this.stmts.getDanmakuEpisodeId.get(
+      username,
+      scopeKey,
+    )) as { episode_id: number } | undefined;
     return row ? row.episode_id : null;
   }
 
@@ -2721,7 +2894,7 @@ private async insertUserProfile(username: string, nickname?: string): Promise<vo
 
   async getDanmakuEnabledPreference(userName: string): Promise<boolean | null> {
     const username = normalizeUsername(userName);
-    const row = await this.stmts.getDanmakuEnabledPreference.get(username) as
+    const row = (await this.stmts.getDanmakuEnabledPreference.get(username)) as
       | { enabled: number }
       | undefined;
     return row ? row.enabled !== 0 : null;
@@ -2736,7 +2909,7 @@ private async insertUserProfile(username: string, nickname?: string): Promise<vo
   }
 
   async getSharedCache(key: string): Promise<SharedCacheRecord | null> {
-    const row = await this.stmts.getSharedCache.get(key) as
+    const row = (await this.stmts.getSharedCache.get(key)) as
       | {
           value_text: string;
           fresh_until: number;
@@ -2760,8 +2933,14 @@ private async insertUserProfile(username: string, nickname?: string): Promise<vo
     leaseUntil: number,
   ): Promise<boolean> {
     return (
-      (await this.stmts.acquireSharedCacheLease.run(key, token, leaseUntil, now))
-        .changes > 0
+      (
+        await this.stmts.acquireSharedCacheLease.run(
+          key,
+          token,
+          leaseUntil,
+          now,
+        )
+      ).changes > 0
     );
   }
 
@@ -2774,22 +2953,28 @@ private async insertUserProfile(username: string, nickname?: string): Promise<vo
     now: number,
   ): Promise<boolean> {
     return (
-      (await this.stmts.setSharedCache.run(
-        value,
-        Buffer.byteLength(value),
-        freshUntil,
-        staleUntil,
-        now,
-        key,
-        token,
-      )).changes > 0
+      (
+        await this.stmts.setSharedCache.run(
+          value,
+          Buffer.byteLength(value),
+          freshUntil,
+          staleUntil,
+          now,
+          key,
+          token,
+        )
+      ).changes > 0
     );
   }
 
   async releaseSharedCacheLease(key: string, token: string): Promise<void> {
-    (await this.d1.run(`DELETE FROM shared_cache
+    await this.d1.run(
+      `DELETE FROM shared_cache
          WHERE cache_key = ? AND lease_token = ?
-           AND LENGTH(value_text) = 0 AND fresh_until = 0 AND stale_until = 0`, key, token));
+           AND LENGTH(value_text) = 0 AND fresh_until = 0 AND stale_until = 0`,
+      key,
+      token,
+    );
     await this.stmts.releaseSharedCacheLease.run(key, token);
   }
 
@@ -2799,21 +2984,26 @@ private async insertUserProfile(username: string, nickname?: string): Promise<vo
       async (batchSize) =>
         (await this.stmts.pruneSharedCache.run(now, now, batchSize)).changes,
       async () =>
-        await this.stmts.getSharedCacheMetadata.all(
+        (await this.stmts.getSharedCacheMetadata.all(
           now,
           SHARED_CACHE_MAX_ENTRIES + 1,
-        ) as SharedCacheMetadata[],
+        )) as SharedCacheMetadata[],
       async (boundary, batchSize) =>
-        (await this.stmts.trimSharedCache.run(
-          now,
-          boundary.updated_at,
-          boundary.updated_at,
-          boundary.cache_key,
-          batchSize,
-        )).changes,
+        (
+          await this.stmts.trimSharedCache.run(
+            now,
+            boundary.updated_at,
+            boundary.updated_at,
+            boundary.cache_key,
+            batchSize,
+          )
+        ).changes,
       async (keys) => {
-        (await this.d1.run(`UPDATE shared_cache SET value_bytes = length(CAST(value_text AS BLOB))
-          WHERE cache_key IN (${keys.map(() => '?').join(',')}) AND value_bytes IS NULL`, ...keys));
+        await this.d1.run(
+          `UPDATE shared_cache SET value_bytes = length(CAST(value_text AS BLOB))
+          WHERE cache_key IN (${keys.map(() => '?').join(',')}) AND value_bytes IS NULL`,
+          ...keys,
+        );
       },
     );
   }
@@ -2825,7 +3015,15 @@ private async insertUserProfile(username: string, nickname?: string): Promise<vo
     leaseUntil: number,
   ): Promise<boolean> {
     return (
-      (await this.d1.run('UPDATE shared_cache SET lease_until = ? WHERE cache_key = ? AND lease_token = ? AND lease_until > ?', leaseUntil, key, token, now)).changes > 0
+      (
+        await this.d1.run(
+          'UPDATE shared_cache SET lease_until = ? WHERE cache_key = ? AND lease_token = ? AND lease_until > ?',
+          leaseUntil,
+          key,
+          token,
+          now,
+        )
+      ).changes > 0
     );
   }
 
@@ -2834,46 +3032,48 @@ private async insertUserProfile(username: string, nickname?: string): Promise<vo
     session: PlaybackSession,
   ): Promise<WatchLevelUp> {
     const username = normalizeUsername(userName);
-    return this.d1
-      .transaction(async () => {
-        const existing = (await this.d1.get('SELECT username, watch_seconds, measurement_version FROM playback_sessions WHERE id = ?', session.id)) as
-          | {
-              username: string;
-              watch_seconds: number;
-              measurement_version: number;
-            }
-          | undefined;
-        if (
-          existing &&
-          (existing.username !== username || existing.measurement_version !== 1)
-        )
-          return null;
-        await this.stmts.setPlaybackSession.run(
-          session.id,
-          username,
-          session.source,
-          session.video_id,
-          session.episode_index,
-          session.title,
-          session.source_name,
-          session.cover,
-          session.year,
-          session.started_at,
-          session.ended_at,
-          session.watch_seconds,
-          session.last_position,
-          session.total_time,
-          session.created_at,
-          session.updated_at,
-        );
-        return this.addWatchLevel(
-          username,
-          Math.max(0, session.watch_seconds - (existing?.watch_seconds ?? 0)) *
-            1000,
-          session,
-          session.ended_at,
-        );
-      })();
+    return this.d1.transaction(async () => {
+      const existing = (await this.d1.get(
+        'SELECT username, watch_seconds, measurement_version FROM playback_sessions WHERE id = ?',
+        session.id,
+      )) as
+        | {
+            username: string;
+            watch_seconds: number;
+            measurement_version: number;
+          }
+        | undefined;
+      if (
+        existing &&
+        (existing.username !== username || existing.measurement_version !== 1)
+      )
+        return null;
+      await this.stmts.setPlaybackSession.run(
+        session.id,
+        username,
+        session.source,
+        session.video_id,
+        session.episode_index,
+        session.title,
+        session.source_name,
+        session.cover,
+        session.year,
+        session.started_at,
+        session.ended_at,
+        session.watch_seconds,
+        session.last_position,
+        session.total_time,
+        session.created_at,
+        session.updated_at,
+      );
+      return this.addWatchLevel(
+        username,
+        Math.max(0, session.watch_seconds - (existing?.watch_seconds ?? 0)) *
+          1000,
+        session,
+        session.ended_at,
+      );
+    })();
   }
 
   async saveWatchSessionReport(
@@ -2883,26 +3083,33 @@ private async insertUserProfile(username: string, nickname?: string): Promise<vo
     history?: WatchHistoryWrite,
   ): Promise<WatchSessionSaveResult> {
     const username = normalizeUsername(userName);
-    return this.d1
-      .transaction(async () => {
-        const existing = (await this.d1.get('SELECT username, watch_seconds, measurement_version FROM playback_sessions WHERE id = ?', session.id)) as
-          | {
-              username: string;
-              watch_seconds: number;
-              measurement_version: number;
-            }
-          | undefined;
-        if (
-          existing &&
-          (existing.username !== username || existing.measurement_version !== 2)
-        )
-          return { historyId: null, levelUp: null };
-        if (
-          !buckets.some((bucket) => bucket.watch_ms > 0) &&
-          !(await this.d1.get('SELECT 1 FROM playback_watch_buckets WHERE username = ? AND session_id = ? AND watch_ms > 0 LIMIT 1', username, session.id))
-        )
-          return { historyId: null, levelUp: null };
-        (await this.d1.run(`INSERT INTO playback_sessions (
+    return this.d1.transaction(async () => {
+      const existing = (await this.d1.get(
+        'SELECT username, watch_seconds, measurement_version FROM playback_sessions WHERE id = ?',
+        session.id,
+      )) as
+        | {
+            username: string;
+            watch_seconds: number;
+            measurement_version: number;
+          }
+        | undefined;
+      if (
+        existing &&
+        (existing.username !== username || existing.measurement_version !== 2)
+      )
+        return { historyId: null, levelUp: null };
+      if (
+        !buckets.some((bucket) => bucket.watch_ms > 0) &&
+        !(await this.d1.get(
+          'SELECT 1 FROM playback_watch_buckets WHERE username = ? AND session_id = ? AND watch_ms > 0 LIMIT 1',
+          username,
+          session.id,
+        ))
+      )
+        return { historyId: null, levelUp: null };
+      await this.d1.run(
+        `INSERT INTO playback_sessions (
         id, username, source, video_id, episode_index, title, source_name, cover, year,
         started_at, ended_at, watch_seconds, last_position, total_time, created_at, updated_at, measurement_version
       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, 2)
@@ -2910,76 +3117,96 @@ private async insertUserProfile(username: string, nickname?: string): Promise<vo
         last_position = excluded.last_position, total_time = excluded.total_time,
         title = excluded.title, source_name = excluded.source_name, cover = excluded.cover, year = excluded.year,
         updated_at = MAX(updated_at, excluded.updated_at), measurement_version = 2
-      WHERE playback_sessions.username = excluded.username`, session.id,
-            username,
-            session.source,
-            session.video_id,
-            session.episode_index,
-            session.title,
-            session.source_name,
-            session.cover,
-            session.year,
-            session.started_at,
-            session.ended_at,
-            session.last_position,
-            session.total_time,
-            session.created_at,
-            session.updated_at));
-        const putBucket = this.d1
-          .prepare(`INSERT INTO playback_watch_buckets (username, session_id, bucket_start, watch_ms)
+      WHERE playback_sessions.username = excluded.username`,
+        session.id,
+        username,
+        session.source,
+        session.video_id,
+        session.episode_index,
+        session.title,
+        session.source_name,
+        session.cover,
+        session.year,
+        session.started_at,
+        session.ended_at,
+        session.last_position,
+        session.total_time,
+        session.created_at,
+        session.updated_at,
+      );
+      const putBucket = this.d1
+        .prepare(`INSERT INTO playback_watch_buckets (username, session_id, bucket_start, watch_ms)
         VALUES (?, ?, ?, ?) ON CONFLICT(username, session_id, bucket_start) DO UPDATE SET watch_ms = MAX(watch_ms, excluded.watch_ms)`);
-        let delta = 0;
-        const bucketTotal = this.d1.prepare(
-          'SELECT COALESCE(SUM(watch_ms), 0) AS total FROM playback_watch_buckets WHERE username = ? AND bucket_start = ?',
+      let delta = 0;
+      const bucketTotal = this.d1.prepare(
+        'SELECT COALESCE(SUM(watch_ms), 0) AS total FROM playback_watch_buckets WHERE username = ? AND bucket_start = ?',
+      );
+      for (const bucket of buckets) {
+        const before = Number(
+          ((await bucketTotal.get(username, bucket.start)) as { total: number })
+            .total,
         );
-        for (const bucket of buckets) {
-          const before = Number(
-            ((await bucketTotal.get(username, bucket.start)) as { total: number })
-              .total,
-          );
-          await putBucket.run(username, session.id, bucket.start, bucket.watch_ms);
-          const after = Number(
-            ((await bucketTotal.get(username, bucket.start)) as { total: number })
-              .total,
-          );
-          delta +=
-            Math.min(after, WATCH_LEVEL_BUCKET_CAP_MS) -
-            Math.min(before, WATCH_LEVEL_BUCKET_CAP_MS);
-        }
-        const levelUp = await this.addWatchLevel(
+        await putBucket.run(
           username,
-          delta,
-          session,
-          session.ended_at,
+          session.id,
+          bucket.start,
+          bucket.watch_ms,
         );
-        const total = (await this.d1.get('SELECT COALESCE(SUM(watch_ms), 0) AS total FROM playback_watch_buckets WHERE username = ? AND session_id = ?', username, session.id)) as { total: number };
-        (await this.d1.run('UPDATE playback_sessions SET watch_seconds = ?, measurement_version = 2 WHERE id = ? AND username = ?', Math.floor(total.total / 1000), session.id, username));
-        if (!history || total.total <= 0) return { historyId: null, levelUp };
-        const values = [
-          session.title,
-          session.source_name,
-          session.cover,
-          session.year,
-          session.episode_index,
-          history.total_episodes,
-          history.group_label ?? null,
-          history.group_index ?? null,
-          history.group_total ?? null,
-          session.last_position,
-          session.total_time,
-          session.updated_at,
-        ];
-        if (history.id) {
-          const result = (await this.d1.run(`UPDATE watch_history SET title = ?, source_name = ?, cover = ?, year = ?,
+        const after = Number(
+          ((await bucketTotal.get(username, bucket.start)) as { total: number })
+            .total,
+        );
+        delta +=
+          Math.min(after, WATCH_LEVEL_BUCKET_CAP_MS) -
+          Math.min(before, WATCH_LEVEL_BUCKET_CAP_MS);
+      }
+      const levelUp = await this.addWatchLevel(
+        username,
+        delta,
+        session,
+        session.ended_at,
+      );
+      const total = (await this.d1.get(
+        'SELECT COALESCE(SUM(watch_ms), 0) AS total FROM playback_watch_buckets WHERE username = ? AND session_id = ?',
+        username,
+        session.id,
+      )) as { total: number };
+      await this.d1.run(
+        'UPDATE playback_sessions SET watch_seconds = ?, measurement_version = 2 WHERE id = ? AND username = ?',
+        Math.floor(total.total / 1000),
+        session.id,
+        username,
+      );
+      if (!history || total.total <= 0) return { historyId: null, levelUp };
+      const values = [
+        session.title,
+        session.source_name,
+        session.cover,
+        session.year,
+        session.episode_index,
+        history.total_episodes,
+        history.group_label ?? null,
+        history.group_index ?? null,
+        history.group_total ?? null,
+        session.last_position,
+        session.total_time,
+        session.updated_at,
+      ];
+      if (history.id) {
+        const result = await this.d1.run(
+          `UPDATE watch_history SET title = ?, source_name = ?, cover = ?, year = ?,
           episode_index = ?, total_episodes = ?, group_label = ?, group_index = ?, group_total = ?,
-          position = ?, duration = ?, last_watched_at = ? WHERE username = ? AND id = ? AND source = ? AND video_id = ?`, ...values,
-              username,
-              history.id,
-              session.source,
-              session.video_id));
-          return { historyId: result.changes ? history.id : null, levelUp };
-        }
-        (await this.d1.run(`INSERT INTO watch_history (
+          position = ?, duration = ?, last_watched_at = ? WHERE username = ? AND id = ? AND source = ? AND video_id = ?`,
+          ...values,
+          username,
+          history.id,
+          session.source,
+          session.video_id,
+        );
+        return { historyId: result.changes ? history.id : null, levelUp };
+      }
+      await this.d1.run(
+        `INSERT INTO watch_history (
         title, source_name, cover, year, episode_index, total_episodes, group_label, group_index, group_total,
         position, duration, last_watched_at, username, id, source, video_id, first_watched_at
       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -2987,17 +3214,24 @@ private async insertUserProfile(username: string, nickname?: string): Promise<vo
         title = excluded.title, source_name = excluded.source_name, cover = excluded.cover, year = excluded.year,
         episode_index = excluded.episode_index, total_episodes = excluded.total_episodes, group_label = excluded.group_label,
         group_index = excluded.group_index, group_total = excluded.group_total, position = excluded.position,
-        duration = excluded.duration, last_watched_at = excluded.last_watched_at`, ...values,
-            username,
-            randomUUID(),
-            session.source,
-            session.video_id,
-            session.started_at));
-        const historyId = (
-          (await this.d1.get('SELECT id FROM watch_history WHERE username = ? AND source = ? AND video_id = ?', username, session.source, session.video_id)) as { id: string }
-        ).id;
-        return { historyId, levelUp };
-      })();
+        duration = excluded.duration, last_watched_at = excluded.last_watched_at`,
+        ...values,
+        username,
+        randomUUID(),
+        session.source,
+        session.video_id,
+        session.started_at,
+      );
+      const historyId = (
+        (await this.d1.get(
+          'SELECT id FROM watch_history WHERE username = ? AND source = ? AND video_id = ?',
+          username,
+          session.source,
+          session.video_id,
+        )) as { id: string }
+      ).id;
+      return { historyId, levelUp };
+    })();
   }
 
   async getWatchHistoryPage(
@@ -3022,9 +3256,12 @@ private async insertUserProfile(username: string, nickname?: string): Promise<vo
       params.push(buildPlaybackSearchLikePattern(keyword));
     }
     params.push(query.limit);
-    const rows = (await this.d1.all(`SELECT id, source, video_id, title, source_name, cover, year, episode_index,
+    const rows = (await this.d1.all(
+      `SELECT id, source, video_id, title, source_name, cover, year, episode_index,
       total_episodes, group_label, group_index, group_total, position, duration, first_watched_at, last_watched_at
-      FROM watch_history WHERE ${conditions.join(' AND ')} ORDER BY last_watched_at DESC, id DESC LIMIT ?`, ...params)) as WatchHistoryEntry[];
+      FROM watch_history WHERE ${conditions.join(' AND ')} ORDER BY last_watched_at DESC, id DESC LIMIT ?`,
+      ...params,
+    )) as WatchHistoryEntry[];
     return rows.map((row) => ({
       ...row,
       group_label: row.group_label ?? undefined,
@@ -3034,7 +3271,11 @@ private async insertUserProfile(username: string, nickname?: string): Promise<vo
   }
 
   async deleteWatchHistoryEntry(userName: string, id: string): Promise<void> {
-    (await this.d1.run('DELETE FROM watch_history WHERE username = ? AND id = ?', normalizeUsername(userName), id));
+    await this.d1.run(
+      'DELETE FROM watch_history WHERE username = ? AND id = ?',
+      normalizeUsername(userName),
+      id,
+    );
   }
 
   async deletePlaybackSessionsBefore(updatedBefore: number): Promise<number> {
@@ -3051,7 +3292,10 @@ private async insertUserProfile(username: string, nickname?: string): Promise<vo
       'DELETE FROM playback_sessions WHERE username = ? AND id = ?',
     );
     const batch = this.d1.transaction(async () => {
-      const rows = (await select.all(cutoff, PLAYBACK_RETENTION_BATCH_SIZE)) as {
+      const rows = (await select.all(
+        cutoff,
+        PLAYBACK_RETENTION_BATCH_SIZE,
+      )) as {
         username: string;
         id: string;
       }[];
@@ -3072,11 +3316,15 @@ private async insertUserProfile(username: string, nickname?: string): Promise<vo
     const periodStart = Number.isFinite(since)
       ? Math.max(0, Math.floor(since))
       : 0;
-    const row = (await this.d1.get(`SELECT
+    const row = (await this.d1.get(
+      `SELECT
           COALESCE(SUM(CASE WHEN watch_seconds > 0 THEN watch_seconds ELSE 0 END), 0) AS total_watch_seconds,
           COALESCE(SUM(CASE WHEN started_at >= ? AND watch_seconds > 0 THEN watch_seconds ELSE 0 END), 0) AS period_watch_seconds
         FROM playback_sessions
-        WHERE username = ?`, periodStart, username)) as PlaybackWatchTotalsRow | undefined;
+        WHERE username = ?`,
+      periodStart,
+      username,
+    )) as PlaybackWatchTotalsRow | undefined;
 
     return {
       totalWatchSeconds: Number(row?.total_watch_seconds || 0),
@@ -3095,7 +3343,10 @@ private async insertUserProfile(username: string, nickname?: string): Promise<vo
     const params = personal
       ? [normalizeUsername(userName), start, end]
       : [start, end];
-    const rows = (await this.d1.all(sourceUsageSql(personal, 'sqlite'), ...params)) as AggregatedSourceUsageRow[];
+    const rows = (await this.d1.all(
+      sourceUsageSql(personal, 'sqlite'),
+      ...params,
+    )) as AggregatedSourceUsageRow[];
     return sourceUsageFromAggregates(rows);
   }
 
@@ -3107,9 +3358,14 @@ private async insertUserProfile(username: string, nickname?: string): Promise<vo
     const username = normalizeUsername(userName);
     if (!Number.isFinite(start) || !Number.isFinite(end) || end <= start)
       return [];
-    return (await this.d1.all(`SELECT source, video_id, episode_index, title, cover, year, started_at, ended_at, watch_seconds
+    return (await this.d1.all(
+      `SELECT source, video_id, episode_index, title, cover, year, started_at, ended_at, watch_seconds
         FROM playback_sessions
-        WHERE username = ? AND started_at >= ? AND started_at < ? AND watch_seconds > 0`, username, start, end)) as PlaybackPeriodSession[];
+        WHERE username = ? AND started_at >= ? AND started_at < ? AND watch_seconds > 0`,
+      username,
+      start,
+      end,
+    )) as PlaybackPeriodSession[];
   }
 
   async hasPlaybackAnnualActivity(
@@ -3117,7 +3373,12 @@ private async insertUserProfile(username: string, nickname?: string): Promise<vo
     start: number,
     end: number,
   ): Promise<boolean> {
-    const row = (await this.d1.get(ANNUAL_MESSAGE_EXISTS_SQL, normalizeUsername(userName), start, end));
+    const row = await this.d1.get(
+      ANNUAL_MESSAGE_EXISTS_SQL,
+      normalizeUsername(userName),
+      start,
+      end,
+    );
     return !!row;
   }
 
@@ -3133,14 +3394,22 @@ private async insertUserProfile(username: string, nickname?: string): Promise<vo
     const earliestStartedAt = earliest?.started_at ?? null;
     if (!Number.isFinite(start) || !Number.isFinite(end) || end <= start)
       return { sessions: [], buckets: [], earliestStartedAt };
-    const sessions = (await this.d1.all(ANNUAL_SESSIONS_SQL, username,
-        end,
-        start,
-        username,
-        start,
-        end,
-        username)) as PlaybackAnnualData['sessions'];
-    const buckets = (await this.d1.all(ANNUAL_BUCKETS_SQL, username, start, end)) as PlaybackAnnualData['buckets'];
+    const sessions = (await this.d1.all(
+      ANNUAL_SESSIONS_SQL,
+      username,
+      end,
+      start,
+      username,
+      start,
+      end,
+      username,
+    )) as PlaybackAnnualData['sessions'];
+    const buckets = (await this.d1.all(
+      ANNUAL_BUCKETS_SQL,
+      username,
+      start,
+      end,
+    )) as PlaybackAnnualData['buckets'];
     return { sessions, buckets, earliestStartedAt };
   }
 
@@ -3185,57 +3454,75 @@ private async insertUserProfile(username: string, nickname?: string): Promise<vo
     const source = input.source.trim().slice(0, 191);
     const reporter = input.reporter.trim().slice(0, 191);
     if (!source || !reporter) return;
-    (await this.d1.run(`INSERT INTO source_health_play (
+    await this.d1.run(
+      `INSERT INTO source_health_play (
       source, bucket_date, reporter, success_count, failure_count, updated_at
     ) VALUES (?, ?, ?, ?, ?, ?)
     ON CONFLICT(source, bucket_date, reporter) DO UPDATE SET
       success_count = success_count + excluded.success_count,
       failure_count = failure_count + excluded.failure_count,
-      updated_at = excluded.updated_at`, source,
-        input.bucketDate,
-        reporter,
-        input.success ? 1 : 0,
-        input.success ? 0 : 1,
-        Date.now()));
+      updated_at = excluded.updated_at`,
+      source,
+      input.bucketDate,
+      reporter,
+      input.success ? 1 : 0,
+      input.success ? 0 : 1,
+      Date.now(),
+    );
   }
 
   async getSourceHealthSearchDaily(
     sinceDate: string,
   ): Promise<SourceHealthSearchDaily[]> {
-    return (await this.d1.all(`SELECT source, bucket_date AS bucketDate,
+    return (await this.d1.all(
+      `SELECT source, bucket_date AS bucketDate,
       ok_count AS okCount, empty_count AS emptyCount, error_count AS errorCount,
       latency_ms_sum AS latencyMsSum, latency_samples AS latencySamples
     FROM source_health_search WHERE bucket_date >= ?
-    ORDER BY bucket_date ASC, source ASC`, sinceDate)) as SourceHealthSearchDaily[];
+    ORDER BY bucket_date ASC, source ASC`,
+      sinceDate,
+    )) as SourceHealthSearchDaily[];
   }
 
   async getSourcePlayReporterDaily(
     sinceDate: string,
   ): Promise<SourcePlayReporterDaily[]> {
-    return (await this.d1.all(`SELECT source, bucket_date AS bucketDate,
+    return (await this.d1.all(
+      `SELECT source, bucket_date AS bucketDate,
       SUM(CASE WHEN success_count > 0 THEN 1 ELSE 0 END) AS successReporterDays,
       SUM(CASE WHEN success_count = 0 AND failure_count > 0 THEN 1 ELSE 0 END) AS failureReporterDays
     FROM source_health_play WHERE bucket_date >= ?
     GROUP BY source, bucket_date
-    ORDER BY bucket_date ASC, source ASC`, sinceDate)) as SourcePlayReporterDaily[];
+    ORDER BY bucket_date ASC, source ASC`,
+      sinceDate,
+    )) as SourcePlayReporterDaily[];
   }
 
   async getSourcePlayReporterSummary(
     sinceDate: string,
   ): Promise<SourcePlayReporterSummary[]> {
-    return (await this.d1.all(`SELECT source,
+    return (await this.d1.all(
+      `SELECT source,
       SUM(CASE WHEN success_count > 0 THEN 1 ELSE 0 END) AS successReporterDays,
       SUM(CASE WHEN success_count = 0 AND failure_count > 0 THEN 1 ELSE 0 END) AS failureReporterDays,
       MAX(CASE WHEN success_count > 0 THEN bucket_date ELSE NULL END) AS lastSuccessDate
     FROM source_health_play WHERE bucket_date >= ?
     GROUP BY source
-    ORDER BY source ASC`, sinceDate)) as SourcePlayReporterSummary[];
+    ORDER BY source ASC`,
+      sinceDate,
+    )) as SourcePlayReporterSummary[];
   }
 
   async purgeSourceHealthBefore(beforeDate: string): Promise<void> {
     this.d1.transaction(async () => {
-      (await this.d1.run('DELETE FROM source_health_search WHERE bucket_date < ?', beforeDate));
-      (await this.d1.run('DELETE FROM source_health_play WHERE bucket_date < ?', beforeDate));
+      await this.d1.run(
+        'DELETE FROM source_health_search WHERE bucket_date < ?',
+        beforeDate,
+      );
+      await this.d1.run(
+        'DELETE FROM source_health_play WHERE bucket_date < ?',
+        beforeDate,
+      );
     })();
   }
 
@@ -3267,13 +3554,19 @@ private async insertUserProfile(username: string, nickname?: string): Promise<vo
   async getSourceProxyFailures(
     sinceDate: string,
   ): Promise<SourceProxyFailureItem[]> {
-    return (await this.d1.all(`SELECT source, reason, SUM(failure_count) AS failureCount
+    return (await this.d1.all(
+      `SELECT source, reason, SUM(failure_count) AS failureCount
        FROM source_proxy_failures WHERE bucket_date >= ?
-       GROUP BY source, reason ORDER BY source ASC, reason ASC`, sinceDate)) as SourceProxyFailureItem[];
+       GROUP BY source, reason ORDER BY source ASC, reason ASC`,
+      sinceDate,
+    )) as SourceProxyFailureItem[];
   }
 
   async purgeSourceProxyFailuresBefore(beforeDate: string): Promise<void> {
-    (await this.d1.run('DELETE FROM source_proxy_failures WHERE bucket_date < ?', beforeDate));
+    await this.d1.run(
+      'DELETE FROM source_proxy_failures WHERE bucket_date < ?',
+      beforeDate,
+    );
   }
 
   async recordSourceRouteStat(input: SourceRouteStatInput): Promise<void> {
@@ -3286,31 +3579,37 @@ private async insertUserProfile(username: string, nickname?: string): Promise<vo
     const successIncrement = input.success ? 1 : 0;
     const failureIncrement = input.success ? 0 : 1;
 
-    (await this.d1.run(`INSERT INTO source_route_stats (
+    await this.d1.run(
+      `INSERT INTO source_route_stats (
           source, route_mode, bucket_date, success_count, failure_count, updated_at
         ) VALUES (?, ?, ?, ?, ?, ?)
         ON CONFLICT(source, route_mode, bucket_date) DO UPDATE SET
           success_count = success_count + excluded.success_count,
           failure_count = failure_count + excluded.failure_count,
-          updated_at = excluded.updated_at`, source,
-        routeMode,
-        bucketDate,
-        successIncrement,
-        failureIncrement,
-        Date.now()));
+          updated_at = excluded.updated_at`,
+      source,
+      routeMode,
+      bucketDate,
+      successIncrement,
+      failureIncrement,
+      Date.now(),
+    );
   }
 
   async getSourceRouteStats(
     sinceDate: string,
   ): Promise<SourceRouteStatsItem[]> {
-    const rows = (await this.d1.all(`SELECT
+    const rows = (await this.d1.all(
+      `SELECT
           source,
           route_mode,
           COALESCE(SUM(success_count), 0) AS success_count,
           COALESCE(SUM(failure_count), 0) AS failure_count
         FROM source_route_stats
         WHERE bucket_date >= ?
-        GROUP BY source, route_mode`, sinceDate)) as SourceRouteStatsRow[];
+        GROUP BY source, route_mode`,
+      sinceDate,
+    )) as SourceRouteStatsRow[];
 
     return rows
       .filter((row) =>
@@ -3328,13 +3627,19 @@ private async insertUserProfile(username: string, nickname?: string): Promise<vo
   }
 
   async purgeSourceRouteStatsBefore(beforeDate: string): Promise<void> {
-    (await this.d1.run('DELETE FROM source_route_stats WHERE bucket_date < ?', beforeDate));
+    await this.d1.run(
+      'DELETE FROM source_route_stats WHERE bucket_date < ?',
+      beforeDate,
+    );
   }
 
   async getAllSourceRouteStatBuckets(): Promise<SourceRouteStatsBucket[]> {
-    const rows = (await this.d1.all(`SELECT source, route_mode, bucket_date, success_count, failure_count
+    const rows = (await this.d1
+      .all(`SELECT source, route_mode, bucket_date, success_count, failure_count
         FROM source_route_stats
-        ORDER BY bucket_date ASC, source ASC, route_mode ASC`)) as (SourceRouteStatsRow & { bucket_date: string })[];
+        ORDER BY bucket_date ASC, source ASC, route_mode ASC`)) as (SourceRouteStatsRow & {
+      bucket_date: string;
+    })[];
 
     return rows
       .filter((row) =>

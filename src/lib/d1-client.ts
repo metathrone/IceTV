@@ -33,7 +33,10 @@ export class D1Runner {
     ...params: unknown[]
   ): Promise<T | undefined> {
     const db = await getD1Database();
-    const row = await db.prepare(sql).bind(...params).first<T>();
+    const row = await db
+      .prepare(sql)
+      .bind(...params)
+      .first<T>();
     return row ?? undefined;
   }
 
@@ -42,13 +45,19 @@ export class D1Runner {
     ...params: unknown[]
   ): Promise<T[]> {
     const db = await getD1Database();
-    const res = await db.prepare(sql).bind(...params).all<T>();
+    const res = await db
+      .prepare(sql)
+      .bind(...params)
+      .all<T>();
     return res.results ?? [];
   }
 
   async run(sql: string, ...params: unknown[]): Promise<D1RunResult> {
     const db = await getD1Database();
-    const res = await db.prepare(sql).bind(...params).run();
+    const res = await db
+      .prepare(sql)
+      .bind(...params)
+      .run();
     return {
       changes: res.meta?.changes ?? 0,
       lastInsertRowid: res.meta?.last_row_id ?? 0,
@@ -76,7 +85,7 @@ export class D1Runner {
   }
 
   transaction<A extends unknown[], R>(
-    fn: (...args: A) => Promise<R>
+    fn: (...args: A) => Promise<R>,
   ): (...args: A) => Promise<R> {
     return fn;
   }

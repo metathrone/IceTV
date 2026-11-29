@@ -1,11 +1,11 @@
-import type { D1Runner } from './d1-client';
-
 import {
   type ResourceLeaseAdmission,
   type ResourceLeaseLimit,
   type SharedResourceStore,
   pruneResourceBatches,
 } from '@/lib/shared-resource-store';
+
+import type { D1Runner } from './d1-client';
 
 export class D1ResourceStore implements SharedResourceStore {
   constructor(private readonly database: D1Runner) {}

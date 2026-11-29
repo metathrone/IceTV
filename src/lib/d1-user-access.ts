@@ -1,4 +1,3 @@
-import type { D1Runner } from './d1-client';
 import { randomUUID } from 'crypto';
 
 import { getOwnerUsername } from '@/lib/env.server';
@@ -26,13 +25,18 @@ import {
 import { normalizeUsername } from '@/lib/username';
 import type { AdminConfig } from '@/types/admin';
 
+import type { D1Runner } from './d1-client';
+
 export class D1UserAccess {
   constructor(private readonly db: D1Runner) {}
 
   async get(username: string): Promise<UserAccess | null> {
     username = normalizeUsername(username);
-    const rows = (await this.db.all('SELECT a.username, a.role, a.banned, a.enabled_apis, m.group_name FROM user_access a LEFT JOIN user_group_members m ON m.username = a.username WHERE a.username = ? AND (a.username = ? OR EXISTS (SELECT 1 FROM users WHERE users.username = a.username)) ORDER BY m.position, m.group_name', username,
-        normalizeUsername(getOwnerUsername() || ''),)) as (Parameters<typeof userAccessFromRow>[0] & {
+    const rows = (await this.db.all(
+      'SELECT a.username, a.role, a.banned, a.enabled_apis, m.group_name FROM user_access a LEFT JOIN user_group_members m ON m.username = a.username WHERE a.username = ? AND (a.username = ? OR EXISTS (SELECT 1 FROM users WHERE users.username = a.username)) ORDER BY m.position, m.group_name',
+      username,
+      normalizeUsername(getOwnerUsername() || ''),
+    )) as (Parameters<typeof userAccessFromRow>[0] & {
       group_name: string | null;
     })[];
     if (!rows[0])
@@ -46,14 +50,20 @@ export class D1UserAccess {
   }
 
   async list(): Promise<UserAccess[]> {
-    const rows = (await this.db.all('SELECT a.username, a.role, a.banned, a.enabled_apis, m.group_name FROM user_access a LEFT JOIN user_group_members m ON m.username = a.username WHERE (a.username = ? OR EXISTS (SELECT 1 FROM users WHERE users.username = a.username)) ORDER BY a.username, m.position, m.group_name', normalizeUsername(getOwnerUsername() || ''),)) as UserAccessJoinedRow[];
+    const rows = (await this.db.all(
+      'SELECT a.username, a.role, a.banned, a.enabled_apis, m.group_name FROM user_access a LEFT JOIN user_group_members m ON m.username = a.username WHERE (a.username = ? OR EXISTS (SELECT 1 FROM users WHERE users.username = a.username)) ORDER BY a.username, m.position, m.group_name',
+      normalizeUsername(getOwnerUsername() || ''),
+    )) as UserAccessJoinedRow[];
     return userAccessListFromRows(rows);
   }
 
   async put(user: UserAccess): Promise<void> {
     const username = normalizeUsername(user.username);
-    (await this.db.run(USER_ACCESS_UPSERT.sqlite, ...userAccessValues(user)));
-    (await this.db.run('DELETE FROM user_group_members WHERE username = ?', username));
+    await this.db.run(USER_ACCESS_UPSERT.sqlite, ...userAccessValues(user));
+    await this.db.run(
+      'DELETE FROM user_group_members WHERE username = ?',
+      username,
+    );
     const insert = this.db.prepare(
       'INSERT INTO user_group_members (username, group_name, position) VALUES (?, ?, ?)',
     );
@@ -143,6 +153,9 @@ export class D1UserAccess {
   }
 
   async backfill(): Promise<void> {
-    (await this.db.run("INSERT OR IGNORE INTO user_access (username, role, banned, updated_at) SELECT username, 'user', 0, ? FROM users", Date.now()));
+    await this.db.run(
+      "INSERT OR IGNORE INTO user_access (username, role, banned, updated_at) SELECT username, 'user', 0, ? FROM users",
+      Date.now(),
+    );
   }
 }

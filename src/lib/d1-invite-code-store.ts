@@ -1,5 +1,3 @@
-import type { D1Runner } from './d1-client';
-
 import type { InviteCode } from '@/features/admin/services/inviteCodes';
 import {
   type InviteCodeBatchCreateResult,
@@ -16,12 +14,16 @@ import {
   MAX_INVITE_CODES,
 } from '@/lib/invite-code-storage';
 
+import type { D1Runner } from './d1-client';
+
 export class D1InviteCodeStore {
   constructor(private readonly db: D1Runner) {}
 
   async all(): Promise<InviteCode[]> {
     return (
-      (await this.db.all('SELECT * FROM invite_codes ORDER BY created_at DESC, code DESC',)) as InviteCodeRow[]
+      (await this.db.all(
+        'SELECT * FROM invite_codes ORDER BY created_at DESC, code DESC',
+      )) as InviteCodeRow[]
     ).map(inviteFromRow);
   }
 
@@ -35,7 +37,10 @@ export class D1InviteCodeStore {
 
   async countActive(now = Date.now()): Promise<number> {
     return (
-      (await this.db.get(`SELECT COUNT(*) AS total FROM invite_codes WHERE ${INVITE_ACTIVE_SQL}`, now)) as { total: number }
+      (await this.db.get(
+        `SELECT COUNT(*) AS total FROM invite_codes WHERE ${INVITE_ACTIVE_SQL}`,
+        now,
+      )) as { total: number }
     ).total;
   }
 
@@ -70,9 +75,7 @@ export class D1InviteCodeStore {
     for (const item of selected) {
       if (await existing.get(item.code, now)) return 'exists';
     }
-    const remove = this.db.prepare(
-      'DELETE FROM invite_codes WHERE code = ?',
-    );
+    const remove = this.db.prepare('DELETE FROM invite_codes WHERE code = ?');
     const insert = this.db.prepare(INVITE_INSERT_SQL);
     for (const item of selected) {
       await remove.run(item.code);
@@ -95,11 +98,20 @@ export class D1InviteCodeStore {
 
   async reserve(code: string): Promise<boolean> {
     return (
-      (await this.db.run(`UPDATE invite_codes SET used_count = used_count + 1 WHERE code = ? AND ${INVITE_ACTIVE_SQL}`, code, Date.now())).changes > 0
+      (
+        await this.db.run(
+          `UPDATE invite_codes SET used_count = used_count + 1 WHERE code = ? AND ${INVITE_ACTIVE_SQL}`,
+          code,
+          Date.now(),
+        )
+      ).changes > 0
     );
   }
 
   async release(code: string): Promise<void> {
-    (await this.db.run('UPDATE invite_codes SET used_count = used_count - 1 WHERE code = ? AND used_count > 0', code));
+    await this.db.run(
+      'UPDATE invite_codes SET used_count = used_count - 1 WHERE code = ? AND used_count > 0',
+      code,
+    );
   }
 }
