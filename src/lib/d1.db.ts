@@ -110,6 +110,10 @@ import {
   SHARED_CACHE_MAX_ENTRIES,
 } from '@/lib/shared-cache-maintenance';
 import {
+  SOURCE_PLAY_FAILURE_SQL,
+  SOURCE_PLAY_SUCCESS_SQL,
+} from '@/lib/source-quality-policy';
+import {
   canManageUserAccess,
   removedAccessReferences,
 } from '@/lib/user-access';
@@ -3462,17 +3466,21 @@ export class D1Storage implements IStorage {
     if (!source || !reporter) return;
     await this.d1.run(
       `INSERT INTO source_health_play (
-      source, bucket_date, reporter, success_count, failure_count, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?)
+      source, bucket_date, reporter, success_count, failure_count, probe_success_count, probe_failure_count, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(source, bucket_date, reporter) DO UPDATE SET
       success_count = success_count + excluded.success_count,
       failure_count = failure_count + excluded.failure_count,
+      probe_success_count = probe_success_count + excluded.probe_success_count,
+      probe_failure_count = probe_failure_count + excluded.probe_failure_count,
       updated_at = excluded.updated_at`,
       source,
       input.bucketDate,
       reporter,
-      input.success ? 1 : 0,
-      input.success ? 0 : 1,
+      !input.probe && input.success ? 1 : 0,
+      !input.probe && !input.success ? 1 : 0,
+      input.probe && input.success ? 1 : 0,
+      input.probe && !input.success ? 1 : 0,
       Date.now(),
     );
   }
@@ -3495,8 +3503,8 @@ export class D1Storage implements IStorage {
   ): Promise<SourcePlayReporterDaily[]> {
     return (await this.d1.all(
       `SELECT source, bucket_date AS bucketDate,
-      SUM(CASE WHEN success_count > 0 THEN 1 ELSE 0 END) AS successReporterDays,
-      SUM(CASE WHEN success_count = 0 AND failure_count > 0 THEN 1 ELSE 0 END) AS failureReporterDays
+      SUM(CASE WHEN ${SOURCE_PLAY_SUCCESS_SQL} THEN 1 ELSE 0 END) AS successReporterDays,
+      SUM(CASE WHEN ${SOURCE_PLAY_FAILURE_SQL} THEN 1 ELSE 0 END) AS failureReporterDays
     FROM source_health_play WHERE bucket_date >= ?
     GROUP BY source, bucket_date
     ORDER BY bucket_date ASC, source ASC`,
@@ -3509,9 +3517,9 @@ export class D1Storage implements IStorage {
   ): Promise<SourcePlayReporterSummary[]> {
     return (await this.d1.all(
       `SELECT source,
-      SUM(CASE WHEN success_count > 0 THEN 1 ELSE 0 END) AS successReporterDays,
-      SUM(CASE WHEN success_count = 0 AND failure_count > 0 THEN 1 ELSE 0 END) AS failureReporterDays,
-      MAX(CASE WHEN success_count > 0 THEN bucket_date ELSE NULL END) AS lastSuccessDate
+      SUM(CASE WHEN ${SOURCE_PLAY_SUCCESS_SQL} THEN 1 ELSE 0 END) AS successReporterDays,
+      SUM(CASE WHEN ${SOURCE_PLAY_FAILURE_SQL} THEN 1 ELSE 0 END) AS failureReporterDays,
+      MAX(CASE WHEN ${SOURCE_PLAY_SUCCESS_SQL} THEN bucket_date ELSE NULL END) AS lastSuccessDate
     FROM source_health_play WHERE bucket_date >= ?
     GROUP BY source
     ORDER BY source ASC`,

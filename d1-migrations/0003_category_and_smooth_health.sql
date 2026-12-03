@@ -29,3 +29,6 @@ CREATE TABLE IF NOT EXISTS source_health_smooth (
 );
 CREATE INDEX IF NOT EXISTS idx_source_health_smooth_bucket
   ON source_health_smooth (bucket_date);
+
+ALTER TABLE source_health_play ADD COLUMN probe_success_count INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE source_health_play ADD COLUMN probe_failure_count INTEGER NOT NULL DEFAULT 0;
