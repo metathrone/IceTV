@@ -2,12 +2,22 @@
 
 import type { NextRequest } from 'next/server';
 
-import { installWebPolyfills } from '@/app/api/test-utils/web-polyfills';
+import { installStreamPolyfills } from '@/app/api/test-utils/stream-polyfills';
+import {
+  fetchResponseThroughProxy,
+  getProxyUrlForTarget,
+} from '@/lib/http-proxy-json';
 import { recordSourceProxyFailure } from '@/lib/source-proxy-failures.server';
 
-installWebPolyfills();
+installStreamPolyfills();
 jest.mock('@/lib/source-proxy-failures.server', () => ({
   recordSourceProxyFailure: jest.fn(),
+}));
+jest.mock('@/lib/dev-proxy', () => ({ isDevProxyActive: () => false }));
+const mockNetwork = jest.fn();
+jest.mock('@/lib/upstream-proxy-pool.server', () => ({
+  ...jest.requireActual('@/lib/upstream-proxy-pool.server'),
+  fetchViaUpstreamRoute: (...args: unknown[]) => mockNetwork(...args),
 }));
 const mockFetch = jest.fn();
 const mockAuthorization = jest.fn(async () => ({
@@ -44,7 +54,7 @@ jest.mock('@/lib/url-guard', () => ({
   UrlValidationError: class extends Error {},
 }));
 jest.mock('@/lib/http-proxy-json', () => ({
-  getProxyUrlForTarget: () => undefined,
+  getProxyUrlForTarget: jest.fn(),
   fetchResponseThroughProxy: jest.fn(),
 }));
 jest.mock('@/lib/config-subscription', () => ({
@@ -76,6 +86,7 @@ const subscriptionRoute =
 const imageRoute =
   require('./image-proxy/route') as typeof import('./image-proxy/route');
 const request = {
+  signal: new AbortController().signal,
   url: 'http://localhost/api/proxy?url=https://example.com/image.jpg&source=live',
   json: async () => ({ url: 'https://example.com/config' }),
 } as NextRequest;
@@ -118,6 +129,7 @@ it.each([
       body: { cancel: jest.fn().mockResolvedValue(undefined) },
     });
     const response = await keyRoute.GET({
+      signal: request.signal,
       url: `${request.url}&icetv-live=${isLive ? '1' : '0'}`,
       headers: new Headers({ 'x-real-ip': '203.0.113.8' }),
     } as NextRequest);
@@ -131,6 +143,53 @@ it.each([
     );
   },
 );
+
+describe.each([false, true])('key 正文标准化（环境代理=%s）', (isLive) => {
+  it.each([
+    ['小写十六进制', Buffer.from('ba9bf05693b9fa202d922dd43a08f281'), 16],
+    ['大小写十六进制', Buffer.from('0123456789abcdefABCDEF0123456789'), 16],
+    ['标准密钥', Buffer.from('0123456789abcdef'), 16],
+    [
+      '二进制 AES-256',
+      Buffer.from(Array.from({ length: 32 }, (_, i) => i)),
+      32,
+    ],
+    ['非十六进制 ASCII', Buffer.from('g'.repeat(32)), 32],
+    ['高位字节', Buffer.alloc(32, 0xe1), 32],
+    ['少于 32 字节', Buffer.from('a'.repeat(31)), 31],
+    ['多于 32 字节', Buffer.from('a'.repeat(33)), 33],
+    ['含换行', Buffer.from(`${'a'.repeat(31)}\n`), 32],
+  ] as const)('%s', async (_name, upstream, expectedLength) => {
+    const headers = new Headers({
+      'Content-Type': 'application/octet-stream',
+      'Content-Length': String(upstream.length),
+    });
+    if (isLive) {
+      jest
+        .mocked(getProxyUrlForTarget)
+        .mockReturnValueOnce(new URL('http://proxy.example:8080'));
+      jest.mocked(fetchResponseThroughProxy).mockResolvedValueOnce({
+        status: 200,
+        statusText: 'OK',
+        headers,
+        body: upstream,
+      });
+    } else {
+      mockFetch.mockResolvedValueOnce(new Response(upstream, { headers }));
+    }
+    const response = await keyRoute.GET({
+      ...request,
+      url: `${request.url}&icetv-live=${isLive ? '1' : '0'}`,
+    } as NextRequest);
+    expect(response.status).toBe(200);
+    const body = Buffer.from(await response.arrayBuffer());
+    expect(body).toEqual(upstream.subarray(0, expectedLength));
+    expect(response.headers.get('Content-Length')).toBe(String(body.length));
+    expect(response.headers.get('Cache-Control')).toBe(
+      isLive ? 'no-cache' : 'private, max-age=3600',
+    );
+  });
+});
 
 it.each([
   ['logo', logoRoute.GET, true],
@@ -153,6 +212,107 @@ it.each([
     );
   },
 );
+
+async function advanceTime(ms: number) {
+  jest.advanceTimersByTime(ms);
+  for (let i = 0; i < 4; i++) {
+    jest.runAllTicks();
+    await new Promise<void>((resolve) =>
+      jest.requireActual('timers').setImmediate(resolve),
+    );
+  }
+}
+
+it.each([
+  ['logo', logoRoute.GET],
+  ['key', keyRoute.GET],
+] as const)(
+  '%s 响应头到达后正文沿用客户端信号且慢正文不记失败',
+  async (name, handle) => {
+    jest.useFakeTimers();
+    try {
+      let body!: ReadableStreamDefaultController<Uint8Array>;
+      let signal!: AbortSignal;
+      mockFetch.mockReset().mockImplementation(async (_url, init) => {
+        signal = init.signal;
+        return new Response(
+          new ReadableStream<Uint8Array>({
+            start(controller) {
+              body = controller;
+              signal.addEventListener(
+                'abort',
+                () => controller.error(signal.reason),
+                { once: true },
+              );
+            },
+          }),
+          { headers: { 'content-type': 'image/png' } },
+        );
+      });
+      const controller = new AbortController();
+      const req = {
+        ...request,
+        signal: controller.signal,
+        url: request.url.replace('image.jpg', `slow-${name}.jpg`),
+      } as NextRequest;
+      const pending = handle(req);
+      await advanceTime(0);
+      await advanceTime(60_000);
+      expect(signal.aborted).toBe(false);
+      body.enqueue(new Uint8Array(16));
+      body.close();
+      await advanceTime(0);
+      expect((await pending).status).toBe(200);
+
+      const cancelled = handle(req);
+      await advanceTime(0);
+      expect(mockFetch).toHaveBeenCalledTimes(2);
+      controller.abort(new Error('client cancelled'));
+      await advanceTime(0);
+      expect(signal.aborted).toBe(true);
+      expect((await cancelled).status).toBe(499);
+    } finally {
+      jest.useRealTimers();
+    }
+  },
+);
+
+it('订阅取消 DNS 等待后迟到结果不发请求', async () => {
+  const actual =
+    jest.requireActual<typeof import('@/lib/url-guard')>('@/lib/url-guard');
+  const network = mockNetwork.mockReset();
+  let resolveDns!: (value: { address: string }[]) => void;
+  let started!: () => void;
+  const ready = new Promise<void>((resolve) => {
+    started = resolve;
+  });
+  actual.clearUrlGuardDnsCacheForTests();
+  actual.setUrlGuardDnsLookupForTests(
+    (() =>
+      new Promise((resolve) => {
+        resolveDns = resolve;
+        started();
+      })) as never,
+  );
+  mockFetch.mockReset().mockImplementation(actual.fetchWithUrlGuard);
+  const controller = new AbortController();
+  try {
+    const pending = subscriptionRoute.POST({
+      ...request,
+      signal: controller.signal,
+    } as NextRequest);
+    await ready;
+    controller.abort(new Error('client cancelled'));
+    expect((await pending).status).toBe(499);
+    resolveDns([{ address: '93.184.216.34' }]);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(network).not.toHaveBeenCalled();
+  } finally {
+    actual.resetUrlGuardDnsLookupForTests();
+    actual.clearUrlGuardDnsCacheForTests();
+    network.mockRestore();
+  }
+});
 
 it('logo 成功响应只允许浏览器私有缓存', async () => {
   mockFetch.mockResolvedValue({
@@ -250,7 +410,7 @@ it('records final key failures once for HTTP and transport errors', async () => 
     }),
   );
   mockFetch.mockRejectedValueOnce(new Error('upstream timeout'));
-  expect((await keyRoute.GET(request)).status).toBe(500);
+  expect((await keyRoute.GET(request)).status).toBe(504);
   expect(recordSourceProxyFailure).toHaveBeenCalledTimes(2);
   expect(recordSourceProxyFailure).toHaveBeenLastCalledWith(
     expect.objectContaining({ route: 'key', reason: 'upstream-timeout' }),

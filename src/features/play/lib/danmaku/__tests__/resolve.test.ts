@@ -10,7 +10,10 @@ import {
 import { loadDanmakuForEpisode } from '@/features/play/lib/danmaku/resolve';
 import { DanmakuEpisodeNotFoundError } from '@/features/play/lib/danmaku/types';
 import { fetchUserDanmaku } from '@/features/play/lib/danmaku/user-client';
-import { writeDanmakuEpisodeSearchTitle } from '@/lib/local-preferences';
+import {
+  readDanmakuEpisodeId,
+  writeDanmakuEpisodeSearchTitle,
+} from '@/lib/local-preferences';
 
 jest.mock('@/features/play/lib/danmaku/client', () => ({
   fetchDanmakuComments: jest.fn(),
@@ -44,6 +47,71 @@ describe('loadDanmakuForEpisode outcomes', () => {
     (rankCandidatesByEpisode as jest.Mock).mockReturnValue([]);
     (fetchDanmakuComments as jest.Mock).mockResolvedValue([]);
   });
+
+  it.each(['mapping', 'search', 'comments'] as const)(
+    '%s 请求期间关闭后停止后续请求，重新开启可完整加载',
+    async (stage) => {
+      let enabled = true;
+      let finish!: () => void;
+      const candidate = {
+        episodeId: 456,
+        animeTitle: '测试影片',
+        episodeTitle: '第1集',
+      };
+      (getPersistedEpisodeId as jest.Mock).mockResolvedValue(null);
+      (searchDanmakuCandidates as jest.Mock).mockResolvedValue([candidate]);
+      (rankCandidatesByEpisode as jest.Mock).mockReturnValue([
+        candidate,
+        { ...candidate, episodeId: 789 },
+      ]);
+      const pending = new Promise<void>((resolve) => {
+        finish = resolve;
+      });
+      const started = new Promise<void>((resolve) => {
+        if (stage === 'mapping') {
+          (getPersistedEpisodeId as jest.Mock).mockImplementationOnce(
+            async () => {
+              resolve();
+              await pending;
+              return null;
+            },
+          );
+        } else if (stage === 'search') {
+          (searchDanmakuCandidates as jest.Mock).mockImplementationOnce(
+            async () => {
+              resolve();
+              await pending;
+              return [candidate];
+            },
+          );
+        } else {
+          (fetchDanmakuComments as jest.Mock).mockImplementationOnce(
+            async () => {
+              resolve();
+              await pending;
+              return [];
+            },
+          );
+        }
+      });
+      const task = loadDanmakuForEpisode(context, () => enabled);
+      await started;
+      enabled = false;
+      finish();
+      expect(await task).toEqual([]);
+      expect(fetchDanmakuComments).toHaveBeenCalledTimes(
+        stage === 'comments' ? 1 : 0,
+      );
+      if (stage === 'mapping')
+        expect(searchDanmakuCandidates).not.toHaveBeenCalled();
+      enabled = true;
+      const items = [{ text: '重新开启', time: 1, mode: 0, color: '#fff' }];
+      (fetchDanmakuComments as jest.Mock).mockResolvedValue(items);
+      expect(await loadDanmakuForEpisode(context, () => enabled)).toEqual(
+        items,
+      );
+    },
+  );
 
   it('reports a comment request failure without clearing its mapping or rejecting plugin startup', async () => {
     (fetchDanmakuComments as jest.Mock).mockRejectedValue(
@@ -173,6 +241,108 @@ describe('loadDanmakuForEpisode outcomes', () => {
     expect(onError).not.toHaveBeenCalled();
   });
 
+  it('repairs an expired search candidate even without a persisted mapping', async () => {
+    const stale = {
+      episodeId: 123,
+      animeTitle: '测试影片',
+      episodeTitle: '第1集',
+    };
+    const fresh = { ...stale, episodeId: 456 };
+    const items = [{ text: 'test', time: 1, mode: 0, color: '#ffffff' }];
+    (getPersistedEpisodeId as jest.Mock).mockResolvedValue(null);
+    (searchDanmakuCandidates as jest.Mock)
+      .mockResolvedValueOnce([stale])
+      .mockResolvedValueOnce([fresh]);
+    (rankCandidatesByEpisode as jest.Mock).mockImplementation((items) => items);
+    (fetchDanmakuComments as jest.Mock)
+      .mockRejectedValueOnce(new DanmakuEpisodeNotFoundError())
+      .mockResolvedValueOnce(items);
+
+    await expect(loadDanmakuForEpisode(context, () => true)).resolves.toEqual(
+      items,
+    );
+
+    expect(searchDanmakuCandidates).toHaveBeenCalledTimes(2);
+    expect(searchDanmakuCandidates).toHaveBeenLastCalledWith(
+      context.searchTitle,
+      undefined,
+      { force: true },
+    );
+    expect(fetchDanmakuComments).toHaveBeenCalledTimes(2);
+    expect(clearPersistedEpisodeId).not.toHaveBeenCalled();
+    expect(readDanmakuEpisodeId('source-a:video-a:0')).toBe(456);
+  });
+
+  it('refreshes only once and skips the failed ID returned by the refresh', async () => {
+    const stale = {
+      episodeId: 123,
+      animeTitle: '测试影片',
+      episodeTitle: '第1集',
+    };
+    (getPersistedEpisodeId as jest.Mock).mockResolvedValue(null);
+    (searchDanmakuCandidates as jest.Mock)
+      .mockResolvedValueOnce([stale])
+      .mockResolvedValueOnce([stale, { ...stale, episodeId: 456 }]);
+    (rankCandidatesByEpisode as jest.Mock).mockImplementation((items) => items);
+    (fetchDanmakuComments as jest.Mock).mockRejectedValue(
+      new DanmakuEpisodeNotFoundError(),
+    );
+
+    await expect(loadDanmakuForEpisode(context, () => true)).resolves.toEqual(
+      [],
+    );
+
+    expect(searchDanmakuCandidates).toHaveBeenCalledTimes(2);
+    expect(fetchDanmakuComments).toHaveBeenCalledTimes(2);
+    expect(fetchDanmakuComments).toHaveBeenLastCalledWith(456, undefined, {
+      force: undefined,
+      keyword: context.searchTitle,
+    });
+  });
+
+  it('shares the comment attempt budget across the initial and refreshed candidates', async () => {
+    const candidates = Array.from({ length: 6 }, (_, index) => ({
+      episodeId: index + 1,
+      animeTitle: '测试影片',
+      episodeTitle: '第1集',
+    }));
+    (getPersistedEpisodeId as jest.Mock).mockResolvedValue(null);
+    (searchDanmakuCandidates as jest.Mock)
+      .mockResolvedValueOnce(candidates)
+      .mockResolvedValueOnce(
+        candidates.map((item) => ({ ...item, episodeId: item.episodeId + 10 })),
+      );
+    (rankCandidatesByEpisode as jest.Mock).mockImplementation((items) => items);
+    (fetchDanmakuComments as jest.Mock)
+      .mockResolvedValueOnce([])
+      .mockResolvedValueOnce([])
+      .mockResolvedValueOnce([])
+      .mockResolvedValueOnce([])
+      .mockResolvedValueOnce([])
+      .mockRejectedValueOnce(new DanmakuEpisodeNotFoundError())
+      .mockResolvedValue([]);
+
+    await loadDanmakuForEpisode(context, () => true);
+
+    expect(searchDanmakuCandidates).toHaveBeenCalledTimes(2);
+    expect(fetchDanmakuComments).toHaveBeenCalledTimes(7);
+  });
+
+  it('does not restart the search after an invalid candidate if the episode changed', async () => {
+    let current = true;
+    (fetchDanmakuComments as jest.Mock).mockImplementation(async () => {
+      current = false;
+      throw new DanmakuEpisodeNotFoundError();
+    });
+
+    await loadDanmakuForEpisode(context, () => true, {
+      isCurrent: () => current,
+    });
+
+    expect(searchDanmakuCandidates).not.toHaveBeenCalled();
+    expect(clearPersistedEpisodeId).not.toHaveBeenCalled();
+  });
+
   it('validates manually bound titles using the saved search keyword', async () => {
     writeDanmakuEpisodeSearchTitle('source-a:video-a:0', '手动搜索标题');
     await loadDanmakuForEpisode(context, () => true);
@@ -204,6 +374,128 @@ describe('loadDanmakuForEpisode with user danmaku', () => {
   afterEach(() => {
     delete (window as { RUNTIME_CONFIG?: unknown }).RUNTIME_CONFIG;
   });
+
+  it.each([false, true])(
+    '短剧仅加载站内弹幕并回填发送目标（强制刷新=%s）',
+    async (forceRefresh) => {
+      const onUserTarget = jest.fn();
+      const onError = jest.fn();
+      (fetchUserDanmaku as jest.Mock).mockResolvedValue({
+        items: [
+          {
+            id: 'short',
+            text: '站内弹幕',
+            time: 3,
+            mode: 0,
+            color: '#ffffff',
+            mine: true,
+          },
+        ],
+        limit: 100,
+      });
+      const items = await loadDanmakuForEpisode(
+        { ...context, externalDanmakuEnabled: false },
+        () => true,
+        { forceRefresh, onUserTarget, onError },
+      );
+      expect(items).toEqual([
+        { text: '站内弹幕', time: 3, mode: 0, color: '#ffffff', border: true },
+      ]);
+      expect(fetchUserDanmaku).toHaveBeenCalledWith('src:source-a:video-a:0');
+      expect(onUserTarget).toHaveBeenCalledWith({
+        key: 'src:source-a:video-a:0',
+        offset: 0,
+        title: context.searchTitle,
+        year: context.searchYear,
+      });
+      expect(getPersistedEpisodeId).not.toHaveBeenCalled();
+      expect(clearPersistedEpisodeId).not.toHaveBeenCalled();
+      expect(searchDanmakuCandidates).not.toHaveBeenCalled();
+      expect(fetchDanmakuComments).not.toHaveBeenCalled();
+      expect(onError).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([
+    { external: 'failed', site: 'data', count: 1, failures: 1 },
+    { external: 'disabled', site: 'failed', count: 0, failures: 1 },
+    { external: 'empty', site: 'empty', count: 0, failures: 0 },
+    { external: 'failed', site: 'failed', count: 0, failures: 2 },
+    { external: 'data', site: 'failed', count: 10, failures: 1 },
+  ])(
+    '外部=$external、站内=$site 时保留可用数据并回报失败环节',
+    async ({ external, site, count, failures }) => {
+      const warning = jest.spyOn(console, 'warn').mockImplementation(() => {});
+      const onError = jest.fn();
+      if (external === 'failed') {
+        (fetchDanmakuComments as jest.Mock).mockRejectedValue(
+          new Error('external'),
+        );
+      } else if (external === 'empty') {
+        (fetchDanmakuComments as jest.Mock).mockResolvedValue([]);
+      }
+      if (site === 'failed') {
+        (fetchUserDanmaku as jest.Mock).mockRejectedValue(new Error('site'));
+      } else {
+        (fetchUserDanmaku as jest.Mock).mockResolvedValue({
+          items:
+            site === 'data'
+              ? [{ ...thirdParty[0], id: 'user', mine: true }]
+              : [],
+          limit: 100,
+        });
+      }
+      const items = await loadDanmakuForEpisode(
+        { ...context, externalDanmakuEnabled: external !== 'disabled' },
+        () => true,
+        { onError },
+      );
+      expect(items).toHaveLength(count);
+      expect(onError).toHaveBeenCalledTimes(failures);
+      if (external === 'disabled')
+        expect(fetchDanmakuComments).not.toHaveBeenCalled();
+      warning.mockRestore();
+    },
+  );
+
+  it('短剧关闭弹幕时跳过站内加载与发送目标回填', async () => {
+    const onUserTarget = jest.fn();
+    await loadDanmakuForEpisode(
+      { ...context, externalDanmakuEnabled: false },
+      () => false,
+      { onUserTarget },
+    );
+    expect(fetchUserDanmaku).not.toHaveBeenCalled();
+    expect(onUserTarget).not.toHaveBeenCalled();
+    expect(getPersistedEpisodeId).not.toHaveBeenCalled();
+  });
+
+  it('第三方评论返回前关闭时跳过用户弹幕读取与发送目标回填', async () => {
+    let enabled = true;
+    (fetchDanmakuComments as jest.Mock).mockImplementationOnce(async () => {
+      enabled = false;
+      return thirdParty;
+    });
+    const onUserTarget = jest.fn();
+    expect(
+      await loadDanmakuForEpisode(context, () => enabled, { onUserTarget }),
+    ).toEqual([]);
+    expect(fetchUserDanmaku).not.toHaveBeenCalled();
+    expect(onUserTarget).not.toHaveBeenCalled();
+  });
+
+  it.each([false, true])(
+    '用户弹幕在关闭后返回（失败=%s）时丢弃旧结果',
+    async (failed) => {
+      let enabled = true;
+      (fetchUserDanmaku as jest.Mock).mockImplementationOnce(async () => {
+        enabled = false;
+        if (failed) throw new Error('late response');
+        return { items: [], limit: 3000 };
+      });
+      expect(await loadDanmakuForEpisode(context, () => enabled)).toEqual([]);
+    },
+  );
 
   it('targets the matched third-party episode and keeps the total within the episode limit', async () => {
     (fetchUserDanmaku as jest.Mock).mockResolvedValue({

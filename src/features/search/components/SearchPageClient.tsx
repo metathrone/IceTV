@@ -12,12 +12,12 @@ import PageLayout from '@/components/PageLayout';
 import SearchBox from '@/components/SearchBox';
 import Spinner from '@/components/Spinner';
 import VideoCard from '@/components/VideoCard';
-import { warmupDanmakuSearchForNavigation } from '@/features/play/lib/danmaku/navigation-warmup';
 import MobileSearchFilterControls from '@/features/search/components/MobileSearchFilterControls';
 import SearchHistory from '@/features/search/components/SearchHistory';
 import { SearchResultsLoading } from '@/features/search/components/SearchPageSkeleton';
 import SearchResultFilter from '@/features/search/components/SearchResultFilter';
 import { VirtualizedSearchGrid } from '@/features/search/components/VirtualizedSearchGrid';
+import { useResultEntrance } from '@/features/search/hooks/useResultEntrance';
 import {
   FilterState,
   reconcileSearchFilter,
@@ -41,10 +41,12 @@ import {
   SEARCH_RESULTS_CONTAINER_CLASS,
 } from '@/features/search/lib/search-layout';
 import { normalizeSearchQueryInput } from '@/features/search/lib/searchQuery';
+import { getContentKind } from '@/lib/content-kind';
 import type { SearchFailedSource } from '@/lib/search-failed-sources';
 
 const DEFAULT_FILTER_STATE: FilterState = {
   source: 'all',
+  contentType: 'all',
   title: 'all',
   year: 'all',
   yearOrder: 'none',
@@ -175,6 +177,7 @@ function AuthenticatedSearchPageClient() {
     filterOptions,
     filteredAllResults,
     filteredAggResults,
+    itemContentKinds,
     getGroupRef,
     isMatchingLoading,
   } = useSearchAggregation({
@@ -200,7 +203,6 @@ function AuthenticatedSearchPageClient() {
       return;
     }
 
-    void warmupDanmakuSearchForNavigation(activeSearchQuery);
     setFilterAll(createDefaultFilterState());
     setFilterAgg(createDefaultFilterState());
   }, [activeSearchQuery]);
@@ -218,6 +220,13 @@ function AuthenticatedSearchPageClient() {
     !allSourcesFailed;
 
   const aggregate = viewMode === 'agg';
+
+  const shouldAnimateEntrance = useResultEntrance(
+    activeSearchQuery,
+    searchResults,
+    !(aggregate && isMatchingLoading),
+  );
+
   const changeAggregate = (next: boolean) => {
     if (next)
       setFilterAgg(
@@ -252,8 +261,21 @@ function AuthenticatedSearchPageClient() {
     ? filterOptions.categoriesAgg
     : filterOptions.categoriesAll;
   const filterValues = aggregate ? filterAgg : filterAll;
-  const setFilterValues = (values: FilterState) =>
-    aggregate ? setFilterAgg(values) : setFilterAll(values);
+  const setFilterValues = (values: FilterState) => {
+    if (aggregate) {
+      setFilterAgg(values);
+      setFilterAll((current) => ({
+        ...current,
+        contentType: values.contentType,
+      }));
+    } else {
+      setFilterAll(values);
+      setFilterAgg((current) => ({
+        ...current,
+        contentType: values.contentType,
+      }));
+    }
+  };
 
   const resetSearch = () => {
     clearSearchSnapshotCache(searchQuery);
@@ -391,6 +413,7 @@ function AuthenticatedSearchPageClient() {
                       source={singleSourceItem?.source}
                       source_name={singleSourceItem?.source_name}
                       from='search'
+                      animateEntrance={shouldAnimateEntrance(item.group)}
                       isAggregate={true}
                       title={item.title}
                       poster={item.poster}
@@ -405,6 +428,11 @@ function AuthenticatedSearchPageClient() {
                       }
                       type={item.type}
                       aggregateGroup={item.group}
+                      portraitHint={item.group.some(
+                        (candidate) =>
+                          (itemContentKinds.get(candidate) ??
+                            getContentKind(candidate)) !== 'film',
+                      )}
                     />
                   );
                 }}
@@ -428,6 +456,12 @@ function AuthenticatedSearchPageClient() {
                     }
                     year={item.year}
                     from='search'
+                    animateEntrance={shouldAnimateEntrance([item])}
+                    portraitHint={
+                      (itemContentKinds.get(item) ?? getContentKind(item)) !==
+                      'film'
+                    }
+                    aggregateGroup={[item]}
                     type={item.episodes.length > 1 ? 'tv' : 'movie'}
                   />
                 )}

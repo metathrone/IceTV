@@ -3,6 +3,7 @@ import {
   Heart,
   LayoutGrid,
   MessageSquare,
+  Smartphone,
   Star,
 } from 'lucide-react';
 import dynamic from 'next/dynamic';
@@ -12,7 +13,9 @@ import React, {
   Suspense,
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
+  useRef,
   useState,
 } from 'react';
 
@@ -245,8 +248,18 @@ interface EpisodeSelectorProps {
   onAddSources?: (newSources: SearchResult[]) => void;
   onDanmakuReload?: DanmakuReloadHandler;
   onDanmakuHeatmapChange?: (enabled: boolean) => void;
-  /** 递增时打开换源面板（播放失败提示里的「选择其他源」） */
+  /** 递增时打开换源面板（播放失败提示里的「选择其他源」或竖屏沉浸换源） */
   openSourcesRequest?: number;
+  /** 递增时打开选集面板（竖屏沉浸底部选集栏） */
+  openEpisodesRequest?: number;
+  /** 递增时打开评价面板（竖屏沉浸右侧评价按钮） */
+  openReviewsRequest?: number;
+  /** 递增时打开弹幕设置面板（竖屏沉浸底部弹幕设置按钮） */
+  openDanmakuRequest?: number;
+  /** 处于竖屏沉浸模式（宽屏下仍通过底部面板响应打开请求） */
+  immersive?: boolean;
+  /** 点击移动端操作行「竖屏播放」按钮进入竖屏沉浸模式 */
+  onEnterVertical?: () => void;
   /** 每集观看进度，下标为集索引 */
   episodeProgress?: (EpisodeProgressView | null)[];
 }
@@ -254,7 +267,28 @@ interface EpisodeSelectorProps {
 type MobileSheetKey = 'episodes' | 'sources' | 'danmaku' | 'reviews';
 type DesktopTabKey = 'main' | 'sources' | 'danmaku' | 'reviews';
 
-const MOBILE_EPISODE_STRIP_SIZE = 12;
+export const MOBILE_EPISODE_STRIP_SIZE = 50;
+const MOBILE_EPISODE_STRIP_LEADING = 24;
+// 自动滚动时让当前集落在左侧第 4 个位置附近，左侧仍可见前 3 集
+const MOBILE_EPISODE_STRIP_TARGET_OFFSET = 3;
+
+export function buildMobileEpisodeStrip(
+  totalEpisodes: number,
+  value: number,
+): number[] {
+  if (totalEpisodes <= 1) {
+    return [];
+  }
+
+  const current = Math.min(Math.max(1, value), totalEpisodes);
+  const maxStart = Math.max(1, totalEpisodes - MOBILE_EPISODE_STRIP_SIZE + 1);
+  const start = Math.min(
+    Math.max(1, current - MOBILE_EPISODE_STRIP_LEADING),
+    maxStart,
+  );
+  const end = Math.min(totalEpisodes, start + MOBILE_EPISODE_STRIP_SIZE - 1);
+  return Array.from({ length: end - start + 1 }, (_, i) => start + i);
+}
 
 const EpisodeSelector: React.FC<EpisodeSelectorProps> = ({
   totalEpisodes,
@@ -284,6 +318,11 @@ const EpisodeSelector: React.FC<EpisodeSelectorProps> = ({
   onDanmakuReload,
   onDanmakuHeatmapChange,
   openSourcesRequest = 0,
+  openEpisodesRequest = 0,
+  openReviewsRequest = 0,
+  openDanmakuRequest = 0,
+  immersive = false,
+  onEnterVertical,
 }) => {
   const runtimeConfig = useRuntimeConfig();
   const danmakuEnabled = runtimeConfig.ENABLE_DANMAKU;
@@ -337,11 +376,46 @@ const EpisodeSelector: React.FC<EpisodeSelectorProps> = ({
     url.searchParams.delete('tab');
     window.history.replaceState(null, '', url);
   }, [reviewsRequest]);
+  const immersiveRef = useRef(immersive);
+  useEffect(() => {
+    const wasImmersive = immersiveRef.current;
+    immersiveRef.current = immersive;
+    if (
+      wasImmersive &&
+      !immersive &&
+      !window.matchMedia(MOBILE_QUERY).matches
+    ) {
+      setMobileSheet(null);
+    }
+  }, [immersive]);
   useEffect(() => {
     if (!openSourcesRequest) return;
     setDesktopTab('sources');
-    if (window.matchMedia(MOBILE_QUERY).matches) setMobileSheet('sources');
+    if (immersiveRef.current || window.matchMedia(MOBILE_QUERY).matches) {
+      setMobileSheet('sources');
+    }
   }, [openSourcesRequest]);
+  useEffect(() => {
+    if (!openEpisodesRequest) return;
+    setDesktopTab('main');
+    if (immersiveRef.current || window.matchMedia(MOBILE_QUERY).matches) {
+      setMobileSheet('episodes');
+    }
+  }, [openEpisodesRequest]);
+  useEffect(() => {
+    if (!openReviewsRequest) return;
+    setDesktopTab('reviews');
+    if (immersiveRef.current || window.matchMedia(MOBILE_QUERY).matches) {
+      setMobileSheet('reviews');
+    }
+  }, [openReviewsRequest]);
+  useEffect(() => {
+    if (!openDanmakuRequest || !danmakuEnabled) return;
+    setDesktopTab('danmaku');
+    if (immersiveRef.current || window.matchMedia(MOBILE_QUERY).matches) {
+      setMobileSheet('danmaku');
+    }
+  }, [openDanmakuRequest, danmakuEnabled]);
   const [reviewEditRequested, setReviewEditRequested] = useState(false);
 
   const reviews = useVideoReviews({
@@ -385,18 +459,105 @@ const EpisodeSelector: React.FC<EpisodeSelectorProps> = ({
     setReviewEditRequested(true);
   }, []);
 
-  const stripEpisodes = useMemo(() => {
-    if (totalEpisodes <= 1) {
-      return [];
+  const stripEpisodes = useMemo(
+    () => buildMobileEpisodeStrip(totalEpisodes, value),
+    [totalEpisodes, value],
+  );
+  const hasStrip = stripEpisodes.length > 0;
+  const stripContainerRef = useRef<HTMLDivElement>(null);
+  const stripScrollStateRef = useRef<{
+    positioned: boolean;
+    windowStart: number | null;
+    lastWidth: number;
+  }>({ positioned: false, windowStart: null, lastWidth: 0 });
+  const latestStripRef = useRef({ stripEpisodes, value });
+
+  const scrollStripToActive = useCallback((forceAuto: boolean) => {
+    const container = stripContainerRef.current;
+    if (!container) return;
+
+    const width = container.clientWidth;
+    const state = stripScrollStateRef.current;
+    if (width <= 0) {
+      state.lastWidth = 0;
+      return;
     }
 
-    const start = Math.max(
-      1,
-      Math.min(value - 3, totalEpisodes - MOBILE_EPISODE_STRIP_SIZE + 1),
+    const { stripEpisodes: episodes, value: currentEpisode } =
+      latestStripRef.current;
+    const activeIndex = episodes.indexOf(currentEpisode);
+    if (activeIndex < 0) return;
+
+    // 前 stripEpisodes.length 个直接子元素与 stripEpisodes 一一对应
+    const firstButton = container.children[0] as HTMLElement | undefined;
+    const anchorIndex = Math.max(
+      0,
+      activeIndex - MOBILE_EPISODE_STRIP_TARGET_OFFSET,
     );
-    const end = Math.min(totalEpisodes, start + MOBILE_EPISODE_STRIP_SIZE - 1);
-    return Array.from({ length: end - start + 1 }, (_, i) => start + i);
-  }, [totalEpisodes, value]);
+    const anchorButton = container.children[anchorIndex] as
+      | HTMLElement
+      | undefined;
+    if (!firstButton || !anchorButton) return;
+
+    const maxScrollLeft = Math.max(0, container.scrollWidth - width);
+    const left = Math.min(
+      maxScrollLeft,
+      Math.max(0, anchorButton.offsetLeft - firstButton.offsetLeft),
+    );
+    const windowStart = episodes[0] ?? null;
+    const reducedMotion =
+      typeof window.matchMedia === 'function' &&
+      window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    const useAuto =
+      forceAuto ||
+      !state.positioned ||
+      state.lastWidth <= 0 ||
+      state.windowStart !== windowStart ||
+      reducedMotion;
+
+    container.scrollTo({
+      left,
+      behavior: useAuto ? 'auto' : 'smooth',
+    });
+    state.positioned = true;
+    state.windowStart = windowStart;
+    state.lastWidth = width;
+  }, []);
+
+  useLayoutEffect(() => {
+    latestStripRef.current = { stripEpisodes, value };
+    if (!hasStrip) {
+      stripScrollStateRef.current = {
+        positioned: false,
+        windowStart: null,
+        lastWidth: 0,
+      };
+      return;
+    }
+    scrollStripToActive(false);
+  }, [hasStrip, stripEpisodes, value, scrollStripToActive]);
+
+  useEffect(() => {
+    if (!hasStrip || typeof ResizeObserver === 'undefined') return;
+    const container = stripContainerRef.current;
+    if (!container) return;
+
+    const observer = new ResizeObserver(() => {
+      const width = container.clientWidth;
+      const prevWidth = stripScrollStateRef.current.lastWidth;
+      if (width <= 0) {
+        stripScrollStateRef.current.lastWidth = 0;
+        return;
+      }
+      if (prevWidth <= 0) {
+        scrollStripToActive(true);
+      } else {
+        stripScrollStateRef.current.lastWidth = width;
+      }
+    });
+    observer.observe(container);
+    return () => observer.disconnect();
+  }, [hasStrip, scrollStripToActive]);
 
   const sourceCount = useMemo(
     () =>
@@ -509,72 +670,86 @@ const EpisodeSelector: React.FC<EpisodeSelectorProps> = ({
     />
   );
 
+  const mobileIconButtonClass =
+    'flex h-9 w-9 shrink-0 items-center justify-center rounded-full border border-gray-200 bg-white dark:border-gray-700 dark:bg-gray-800';
   const mobileActionButtonClass =
-    'flex h-9 items-center gap-1 rounded-full bg-gray-900/[0.05] px-3 text-xs text-gray-700 transition-colors active:bg-gray-900/[0.09] dark:bg-white/[0.06] dark:text-gray-200 dark:active:bg-white/[0.1]';
+    'flex h-9 shrink-0 items-center gap-1 whitespace-nowrap rounded-full bg-gray-900/[0.05] px-3 text-xs text-gray-700 transition-colors active:bg-gray-900/[0.09] dark:bg-white/[0.06] dark:text-gray-200 dark:active:bg-white/[0.1]';
 
   return (
     <div className='-mx-4 flex h-full flex-col overflow-hidden px-4 md:mx-0 md:ml-1 md:px-0'>
       <div className='flex min-h-0 flex-1 flex-col md:hidden'>
-        <div className='flex items-center justify-between gap-2 py-1'>
-          <div className='flex shrink-0 items-center gap-1.5'>
-            {onToggleFavorite && (
-              <button
-                type='button'
-                aria-label={favorited ? '取消收藏' : '添加收藏'}
-                aria-pressed={favorited}
-                className='flex h-9 w-9 items-center justify-center rounded-full border border-gray-200 bg-white dark:border-gray-700 dark:bg-gray-800'
-                onClick={onToggleFavorite}
-              >
-                <Heart
-                  className={`h-4 w-4 ${
-                    favorited
-                      ? 'fill-red-500 text-red-500'
-                      : 'text-gray-500 dark:text-gray-400'
-                  }`}
-                />
-              </button>
-            )}
-            {hasEpisodesTab && (
-              <button
-                type='button'
-                className={mobileActionButtonClass}
-                onClick={() => setMobileSheet('episodes')}
-              >
-                <LayoutGrid className='h-3.5 w-3.5' />
-                选集
-              </button>
-            )}
+        <div className='scrollbar-hide -mx-4 flex shrink-0 items-center gap-1.5 overflow-x-auto px-4 py-1'>
+          {onToggleFavorite && (
+            <button
+              type='button'
+              aria-label={favorited ? '取消收藏' : '添加收藏'}
+              aria-pressed={favorited}
+              className={mobileIconButtonClass}
+              onClick={onToggleFavorite}
+            >
+              <Heart
+                className={`h-4 w-4 ${
+                  favorited
+                    ? 'fill-red-500 text-red-500'
+                    : 'text-gray-500 dark:text-gray-400'
+                }`}
+              />
+            </button>
+          )}
+          {onEnterVertical && (
+            <button
+              type='button'
+              aria-label='竖屏播放'
+              title='竖屏播放'
+              className={mobileIconButtonClass}
+              onClick={onEnterVertical}
+            >
+              <Smartphone className='h-4 w-4 text-gray-500 dark:text-gray-400' />
+            </button>
+          )}
+          {hasEpisodesTab && (
             <button
               type='button'
               className={mobileActionButtonClass}
-              onClick={() => setMobileSheet('sources')}
+              onClick={() => setMobileSheet('episodes')}
             >
-              <ArrowLeftRight className='h-3.5 w-3.5' />
-              换源
+              <LayoutGrid className='h-3.5 w-3.5' />
+              选集
             </button>
-            {danmakuEnabled && (
-              <button
-                type='button'
-                className={mobileActionButtonClass}
-                onClick={() => setMobileSheet('danmaku')}
-              >
-                <MessageSquare className='h-3.5 w-3.5' />
-                弹幕
-              </button>
-            )}
+          )}
+          <button
+            type='button'
+            className={mobileActionButtonClass}
+            onClick={() => setMobileSheet('sources')}
+          >
+            <ArrowLeftRight className='h-3.5 w-3.5' />
+            换源
+          </button>
+          {danmakuEnabled && (
             <button
               type='button'
               className={mobileActionButtonClass}
-              onClick={() => setMobileSheet('reviews')}
+              onClick={() => setMobileSheet('danmaku')}
             >
-              <Star className='h-3.5 w-3.5' />
-              评价
+              <MessageSquare className='h-3.5 w-3.5' />
+              弹幕
             </button>
-          </div>
+          )}
+          <button
+            type='button'
+            className={mobileActionButtonClass}
+            onClick={() => setMobileSheet('reviews')}
+          >
+            <Star className='h-3.5 w-3.5' />
+            评价
+          </button>
         </div>
 
         {stripEpisodes.length > 0 && (
-          <div className='scrollbar-hide -mx-4 mt-2 flex scroll-px-4 gap-2 overflow-x-auto px-4 pb-1'>
+          <div
+            ref={stripContainerRef}
+            className='scrollbar-hide relative -mx-4 mt-2 flex scroll-px-4 gap-2 overflow-x-auto px-4 pb-1'
+          >
             {stripEpisodes.map((episodeNumber) => {
               const active = episodeNumber === value;
               const progress = episodeProgress?.[episodeNumber - 1];
@@ -618,6 +793,7 @@ const EpisodeSelector: React.FC<EpisodeSelectorProps> = ({
         <MobileSheet
           open={mobileSheet === 'episodes'}
           title='选集'
+          allowWide={immersive}
           onClose={() => setMobileSheet(null)}
         >
           <div className='flex h-[60dvh] flex-col overflow-hidden'>
@@ -628,6 +804,7 @@ const EpisodeSelector: React.FC<EpisodeSelectorProps> = ({
         <MobileSheet
           open={mobileSheet === 'sources'}
           title='换源'
+          allowWide={immersive}
           onClose={() => setMobileSheet(null)}
         >
           <div className='flex h-[60dvh] flex-col overflow-hidden'>
@@ -639,6 +816,7 @@ const EpisodeSelector: React.FC<EpisodeSelectorProps> = ({
           <MobileSheet
             open={mobileSheet === 'danmaku'}
             title='弹幕'
+            allowWide={immersive}
             onClose={() => setMobileSheet(null)}
           >
             <div className='flex h-[60dvh] flex-col overflow-hidden'>
@@ -650,6 +828,7 @@ const EpisodeSelector: React.FC<EpisodeSelectorProps> = ({
         <MobileSheet
           open={mobileSheet === 'reviews'}
           title='评价'
+          allowWide={immersive}
           onClose={() => setMobileSheet(null)}
         >
           <div className='flex h-[70dvh] flex-col overflow-hidden'>

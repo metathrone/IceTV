@@ -8,6 +8,7 @@ import {
   assertAnnualRecapMessages,
   assertAnnualRecapStorage,
 } from '@/lib/__tests__/__fixtures__/annual-recap-contract';
+import { assertCategoryHealthStorage } from '@/lib/__tests__/__fixtures__/category-health-contract';
 import { assertMessageSummaries } from '@/lib/__tests__/__fixtures__/message-summary-contract';
 import {
   assertPlayRecordEpisodeProgress,
@@ -26,8 +27,10 @@ import {
 import { assertPlaybackAnnualData } from '@/lib/__tests__/__fixtures__/playback-annual-contract';
 import { assertPlaybackPeriodRange } from '@/lib/__tests__/__fixtures__/playback-period-contract';
 import {
+  assertSourcePlayProbePrecedence,
   assertSourceProxyFailures,
   assertSourceRoutePhases,
+  assertSourceSmoothness,
 } from '@/lib/__tests__/__fixtures__/source-route-contract';
 import { assertStatsReuse } from '@/lib/__tests__/__fixtures__/stats-reuse-contract';
 import { userNoticeContract } from '@/lib/__tests__/__fixtures__/user-notice-contract';
@@ -1152,6 +1155,18 @@ describe('sqlite storage contract', () => {
     await expect(storage.getAdminConfig()).rejects.toThrow();
   });
 
+  it('accumulates, groups and purges smoothness increments', async () => {
+    const storage = new LocalSqliteStorage(':memory:');
+    try {
+      await assertSourceSmoothness(storage);
+      await assertSourcePlayProbePrecedence(storage);
+    } finally {
+      (
+        storage as unknown as { db: import('better-sqlite3').Database }
+      ).db.close();
+    }
+  });
+
   it('separates route phases', async () => {
     const storage = new LocalSqliteStorage(':memory:');
     await assertSourceRoutePhases(storage);
@@ -1339,6 +1354,15 @@ it('reopening preserves business state and repairs missing user rows', async () 
       watch_seconds: 30,
     });
     const level = await storage.getWatchLevel('alice');
+    await storage.recordSourcePlayReport({
+      source: 'legacy-health',
+      bucketDate: '2026-01-10',
+      reporter: 'viewer',
+      success: false,
+    });
+    raw().exec(
+      'ALTER TABLE source_health_play DROP COLUMN probe_success_count; ALTER TABLE source_health_play DROP COLUMN probe_failure_count',
+    );
     raw().exec(
       "DELETE FROM user_access WHERE username = 'bob'; DELETE FROM user_profiles WHERE username = 'bob'; DELETE FROM user_login_activity WHERE username = 'bob'",
     );
@@ -1347,6 +1371,32 @@ it('reopening preserves business state and repairs missing user rows', async () 
     );
     raw().close();
     storage = new LocalSqliteStorage(filename);
+    expect(
+      (await storage.getSourcePlayReporterSummary('2026-01-10'))[0],
+    ).toMatchObject({ source: 'legacy-health', failureReporterDays: 1 });
+    await storage.recordSourcePlayReport({
+      source: 'legacy-health',
+      bucketDate: '2026-01-10',
+      reporter: 'viewer',
+      success: true,
+      probe: true,
+    });
+    expect(
+      (await storage.getSourcePlayReporterSummary('2026-01-10'))[0],
+    ).toMatchObject({ failureReporterDays: 1, successReporterDays: 0 });
+    const probeColumns = (
+      raw().prepare('PRAGMA table_info(source_health_play)').all() as {
+        name: string;
+        notnull: number;
+        dflt_value: string;
+      }[]
+    ).filter(({ name }) => name.startsWith('probe_'));
+    expect(probeColumns).toHaveLength(2);
+    expect(
+      probeColumns.every(
+        (column) => column.notnull === 1 && column.dflt_value === '0',
+      ),
+    ).toBe(true);
     expect((await storage.getUserAccess('alice'))?.role).toBe('admin');
     expect((await storage.getUserAccess('bob'))?.role).toBe('user');
     expect(await storage.getUserProfile('bob')).not.toBeNull();
@@ -1390,5 +1440,16 @@ it('写历史失败时会话和时间桶同时回滚', async () => {
     );
   } finally {
     raw.close();
+  }
+});
+
+it('atomically accumulates case-sensitive category health buckets and purges by UTC date', async () => {
+  const storage = new LocalSqliteStorage(':memory:');
+  try {
+    await assertCategoryHealthStorage(storage);
+  } finally {
+    (
+      storage as unknown as { db: import('better-sqlite3').Database }
+    ).db.close();
   }
 });

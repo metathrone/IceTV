@@ -120,6 +120,10 @@ import {
   SHARED_CACHE_MAX_ENTRIES,
 } from '@/lib/shared-cache-maintenance';
 import {
+  SOURCE_PLAY_FAILURE_SQL,
+  SOURCE_PLAY_SUCCESS_SQL,
+} from '@/lib/source-quality-policy';
+import {
   canManageUserAccess,
   removedAccessReferences,
   userAccessSchema,
@@ -188,6 +192,7 @@ import {
 } from './tracking-sql';
 import {
   AdminVideoReviewPage,
+  CategoryHealthRow,
   Favorite,
   IStorage,
   MetadataRecordPage,
@@ -213,6 +218,9 @@ import {
   SourceRouteStatInput,
   SourceRouteStatsBucket,
   SourceRouteStatsItem,
+  SourceSmoothBreakdownItem,
+  SourceSmoothReporterDaily,
+  SourceSmoothReportInput,
   UserMessageState,
   UserMessageStateUpdate,
   VideoReview,
@@ -659,7 +667,7 @@ export class MySqlStorage implements IStorage {
         updated_at BIGINT NOT NULL,
         PRIMARY KEY (source, route_mode, bucket_date),
         KEY idx_source_route_stats_bucket (bucket_date)
-      ) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci`,
+      ) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin`,
       `CREATE TABLE IF NOT EXISTS source_proxy_failures (
         source VARCHAR(191) NOT NULL,
         bucket_date CHAR(10) NOT NULL,
@@ -668,6 +676,18 @@ export class MySqlStorage implements IStorage {
         updated_at BIGINT NOT NULL,
         PRIMARY KEY (source, bucket_date, reason),
         KEY idx_source_proxy_failures_bucket (bucket_date)
+      ) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin`,
+      `CREATE TABLE IF NOT EXISTS category_health (
+        category_query VARCHAR(191) NOT NULL,
+        bucket_date CHAR(10) NOT NULL,
+        ok_count BIGINT NOT NULL DEFAULT 0,
+        empty_count BIGINT NOT NULL DEFAULT 0,
+        error_count BIGINT NOT NULL DEFAULT 0,
+        latency_ms_sum DOUBLE NOT NULL DEFAULT 0,
+        latency_samples BIGINT NOT NULL DEFAULT 0,
+        updated_at BIGINT NOT NULL,
+        PRIMARY KEY (category_query, bucket_date),
+        KEY idx_category_health_bucket (bucket_date)
       ) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin`,
       `CREATE TABLE IF NOT EXISTS source_health_search (
         source VARCHAR(191) NOT NULL,
@@ -680,17 +700,33 @@ export class MySqlStorage implements IStorage {
         updated_at BIGINT NOT NULL,
         PRIMARY KEY (source, bucket_date),
         KEY idx_source_health_search_bucket (bucket_date)
-      ) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci`,
+      ) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin`,
       `CREATE TABLE IF NOT EXISTS source_health_play (
         source VARCHAR(191) NOT NULL,
         bucket_date CHAR(10) NOT NULL,
         reporter VARCHAR(191) NOT NULL,
         success_count BIGINT NOT NULL DEFAULT 0,
         failure_count BIGINT NOT NULL DEFAULT 0,
+        probe_success_count BIGINT NOT NULL DEFAULT 0,
+        probe_failure_count BIGINT NOT NULL DEFAULT 0,
         updated_at BIGINT NOT NULL,
         PRIMARY KEY (source, bucket_date, reporter),
         KEY idx_source_health_play_bucket (bucket_date)
-      ) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci`,
+      ) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin`,
+      `CREATE TABLE IF NOT EXISTS source_health_smooth (
+        source VARCHAR(191) NOT NULL,
+        bucket_date CHAR(10) NOT NULL,
+        reporter VARCHAR(191) NOT NULL,
+        route_mode VARCHAR(16) NOT NULL,
+        media_type VARCHAR(16) NOT NULL,
+        watch_ms BIGINT NOT NULL DEFAULT 0,
+        stall_ms BIGINT NOT NULL DEFAULT 0,
+        stall_count BIGINT NOT NULL DEFAULT 0,
+        unknown_ms BIGINT NOT NULL DEFAULT 0,
+        updated_at BIGINT NOT NULL,
+        PRIMARY KEY (source, bucket_date, reporter, route_mode, media_type),
+        KEY idx_source_health_smooth_bucket (bucket_date)
+      ) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin`,
       `CREATE TABLE IF NOT EXISTS user_danmaku_episodes (
         username VARCHAR(191) NOT NULL,
         scope_key VARCHAR(255) NOT NULL,
@@ -731,6 +767,68 @@ export class MySqlStorage implements IStorage {
 
     for (const statement of statements) {
       await this.pool.execute(statement);
+    }
+    // ci 改为 bin 只细分原有键的等价类，不会产生新的主键冲突。
+    for (const [table, columns] of Object.entries({
+      source_route_stats: {
+        source: 'VARCHAR(191)',
+        route_mode: 'VARCHAR(16)',
+        bucket_date: 'CHAR(10)',
+      },
+      source_proxy_failures: {
+        source: 'VARCHAR(191)',
+        bucket_date: 'CHAR(10)',
+        reason: 'VARCHAR(32)',
+      },
+      source_health_search: {
+        source: 'VARCHAR(191)',
+        bucket_date: 'CHAR(10)',
+      },
+      source_health_play: {
+        source: 'VARCHAR(191)',
+        bucket_date: 'CHAR(10)',
+        reporter: 'VARCHAR(191)',
+      },
+      source_health_smooth: {
+        source: 'VARCHAR(191)',
+        bucket_date: 'CHAR(10)',
+        reporter: 'VARCHAR(191)',
+        route_mode: 'VARCHAR(16)',
+        media_type: 'VARCHAR(16)',
+      },
+    })) {
+      const [columnsToMigrate] = await this.pool.query<RowDataPacket[]>(
+        `SELECT COLUMN_NAME FROM information_schema.COLUMNS
+         WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ?
+           AND COLLATION_NAME <> 'utf8mb4_bin'`,
+        [table],
+      );
+      const changes = Object.entries(columns)
+        .filter(([column]) =>
+          columnsToMigrate.some((row) => row.COLUMN_NAME === column),
+        )
+        .map(
+          ([column, type]) =>
+            `MODIFY COLUMN ${column} ${type} CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL`,
+        );
+      if (changes.length) {
+        await this.pool.execute(`ALTER TABLE ${table} ${changes.join(', ')}`);
+      }
+    }
+    for (const column of ['probe_success_count', 'probe_failure_count']) {
+      const [columns] = await this.pool.query<RowDataPacket[]>(
+        `SHOW COLUMNS FROM source_health_play LIKE '${column}'`,
+      );
+      if (!columns.length) {
+        try {
+          await this.pool.execute(
+            `ALTER TABLE source_health_play ADD COLUMN ${column} BIGINT NOT NULL DEFAULT 0`,
+          );
+        } catch (error) {
+          if ((error as { code?: string }).code !== 'ER_DUP_FIELDNAME')
+            throw error;
+        }
+      }
     }
     const [cacheColumns] = await this.pool.query<RowDataPacket[]>(
       "SHOW COLUMNS FROM shared_cache LIKE 'value_bytes'",
@@ -3961,6 +4059,62 @@ export class MySqlStorage implements IStorage {
     };
   }
 
+  async recordCategoryHealth(row: CategoryHealthRow): Promise<void> {
+    await this.ensureInitialized();
+    await this.pool.execute(
+      `INSERT INTO category_health (
+        category_query, bucket_date, ok_count, empty_count, error_count, latency_ms_sum, latency_samples, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+      ON DUPLICATE KEY UPDATE
+        ok_count = ok_count + VALUES(ok_count),
+        empty_count = empty_count + VALUES(empty_count),
+        error_count = error_count + VALUES(error_count),
+        latency_ms_sum = latency_ms_sum + VALUES(latency_ms_sum),
+        latency_samples = latency_samples + VALUES(latency_samples),
+        updated_at = VALUES(updated_at)`,
+      [
+        row.query,
+        row.bucketDate,
+        row.okCount,
+        row.emptyCount,
+        row.errorCount,
+        row.latencyMsSum,
+        row.latencySamples,
+        Date.now(),
+      ],
+    );
+  }
+
+  async getCategoryHealthDaily(
+    sinceDate: string,
+  ): Promise<CategoryHealthRow[]> {
+    await this.ensureInitialized();
+    const [rows] = await this.pool.query<(RowDataPacket & CategoryHealthRow)[]>(
+      `SELECT category_query AS query, bucket_date AS bucketDate,
+        ok_count AS okCount, empty_count AS emptyCount, error_count AS errorCount,
+        latency_ms_sum AS latencyMsSum, latency_samples AS latencySamples
+      FROM category_health WHERE bucket_date >= ?
+      ORDER BY bucket_date ASC, category_query ASC`,
+      [sinceDate],
+    );
+    return rows.map((row) => ({
+      ...row,
+      okCount: Number(row.okCount),
+      emptyCount: Number(row.emptyCount),
+      errorCount: Number(row.errorCount),
+      latencyMsSum: Number(row.latencyMsSum),
+      latencySamples: Number(row.latencySamples),
+    }));
+  }
+
+  async purgeCategoryHealthBefore(beforeDate: string): Promise<void> {
+    await this.ensureInitialized();
+    await this.pool.execute(
+      'DELETE FROM category_health WHERE bucket_date < ?',
+      [beforeDate],
+    );
+  }
+
   async recordSourceHealthSearchBatch(
     rows: SourceHealthSearchDelta[],
   ): Promise<void> {
@@ -4007,21 +4161,102 @@ export class MySqlStorage implements IStorage {
     await this.ensureInitialized();
     await this.pool.execute(
       `INSERT INTO source_health_play (
-      source, bucket_date, reporter, success_count, failure_count, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?)
+      source, bucket_date, reporter, success_count, failure_count, probe_success_count, probe_failure_count, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
     ON DUPLICATE KEY UPDATE
       success_count = success_count + VALUES(success_count),
       failure_count = failure_count + VALUES(failure_count),
+      probe_success_count = probe_success_count + VALUES(probe_success_count),
+      probe_failure_count = probe_failure_count + VALUES(probe_failure_count),
       updated_at = VALUES(updated_at)`,
       [
         source,
         input.bucketDate,
         reporter,
-        input.success ? 1 : 0,
-        input.success ? 0 : 1,
+        !input.probe && input.success ? 1 : 0,
+        !input.probe && !input.success ? 1 : 0,
+        input.probe && input.success ? 1 : 0,
+        input.probe && !input.success ? 1 : 0,
         Date.now(),
       ],
     );
+  }
+
+  async recordSourceSmoothReport(
+    input: SourceSmoothReportInput,
+  ): Promise<void> {
+    await this.ensureInitialized();
+    await this.pool.execute(
+      `INSERT INTO source_health_smooth (
+      source, bucket_date, reporter, route_mode, media_type,
+      watch_ms, stall_ms, stall_count, unknown_ms, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON DUPLICATE KEY UPDATE
+      watch_ms = watch_ms + VALUES(watch_ms),
+      stall_ms = stall_ms + VALUES(stall_ms),
+      stall_count = stall_count + VALUES(stall_count),
+      unknown_ms = unknown_ms + VALUES(unknown_ms),
+      updated_at = VALUES(updated_at)`,
+      [
+        input.source,
+        input.bucketDate,
+        input.reporter,
+        input.routeMode,
+        input.mediaType,
+        input.watchMs,
+        input.stallMs,
+        input.stallCount,
+        input.unknownMs,
+        Date.now(),
+      ],
+    );
+  }
+
+  async getSourceSmoothReporterDaily(
+    sinceDate: string,
+  ): Promise<SourceSmoothReporterDaily[]> {
+    await this.ensureInitialized();
+    const [rows] = await this.pool.query<
+      (RowDataPacket & SourceSmoothReporterDaily)[]
+    >(
+      `SELECT source, bucket_date AS bucketDate, reporter,
+      SUM(watch_ms) AS watchMs, SUM(stall_ms) AS stallMs, SUM(stall_count) AS stallCount
+      FROM source_health_smooth WHERE bucket_date >= ?
+      GROUP BY source, bucket_date, reporter
+      ORDER BY bucket_date ASC, source ASC, reporter ASC`,
+      [sinceDate],
+    );
+    return rows.map((row) => ({
+      ...row,
+      watchMs: Number(row.watchMs),
+      stallMs: Number(row.stallMs),
+      stallCount: Number(row.stallCount),
+    }));
+  }
+
+  async getSourceSmoothBreakdown(
+    sinceDate: string,
+  ): Promise<SourceSmoothBreakdownItem[]> {
+    await this.ensureInitialized();
+    const [rows] = await this.pool.query<
+      (RowDataPacket & SourceSmoothBreakdownItem)[]
+    >(
+      `SELECT source, route_mode AS routeMode, media_type AS mediaType,
+      SUM(watch_ms) AS watchMs, SUM(stall_ms) AS stallMs, SUM(stall_count) AS stallCount,
+      SUM(unknown_ms) AS unknownMs, COUNT(*) AS reporterDays
+      FROM source_health_smooth WHERE bucket_date >= ?
+      GROUP BY source, route_mode, media_type
+      ORDER BY source ASC, route_mode ASC, media_type ASC`,
+      [sinceDate],
+    );
+    return rows.map((row) => ({
+      ...row,
+      watchMs: Number(row.watchMs),
+      stallMs: Number(row.stallMs),
+      stallCount: Number(row.stallCount),
+      unknownMs: Number(row.unknownMs),
+      reporterDays: Number(row.reporterDays),
+    }));
   }
 
   async getSourceHealthSearchDaily(
@@ -4056,8 +4291,8 @@ export class MySqlStorage implements IStorage {
       (RowDataPacket & SourcePlayReporterDaily)[]
     >(
       `SELECT source, bucket_date AS bucketDate,
-      SUM(CASE WHEN success_count > 0 THEN 1 ELSE 0 END) AS successReporterDays,
-      SUM(CASE WHEN success_count = 0 AND failure_count > 0 THEN 1 ELSE 0 END) AS failureReporterDays
+      SUM(CASE WHEN ${SOURCE_PLAY_SUCCESS_SQL} THEN 1 ELSE 0 END) AS successReporterDays,
+      SUM(CASE WHEN ${SOURCE_PLAY_FAILURE_SQL} THEN 1 ELSE 0 END) AS failureReporterDays
     FROM source_health_play WHERE bucket_date >= ?
     GROUP BY source, bucket_date
     ORDER BY bucket_date ASC, source ASC`,
@@ -4078,9 +4313,9 @@ export class MySqlStorage implements IStorage {
       (RowDataPacket & SourcePlayReporterSummary)[]
     >(
       `SELECT source,
-      SUM(CASE WHEN success_count > 0 THEN 1 ELSE 0 END) AS successReporterDays,
-      SUM(CASE WHEN success_count = 0 AND failure_count > 0 THEN 1 ELSE 0 END) AS failureReporterDays,
-      MAX(CASE WHEN success_count > 0 THEN bucket_date ELSE NULL END) AS lastSuccessDate
+      SUM(CASE WHEN ${SOURCE_PLAY_SUCCESS_SQL} THEN 1 ELSE 0 END) AS successReporterDays,
+      SUM(CASE WHEN ${SOURCE_PLAY_FAILURE_SQL} THEN 1 ELSE 0 END) AS failureReporterDays,
+      MAX(CASE WHEN ${SOURCE_PLAY_SUCCESS_SQL} THEN bucket_date ELSE NULL END) AS lastSuccessDate
     FROM source_health_play WHERE bucket_date >= ?
     GROUP BY source
     ORDER BY source ASC`,
@@ -4101,6 +4336,10 @@ export class MySqlStorage implements IStorage {
       );
       await connection.execute(
         'DELETE FROM source_health_play WHERE bucket_date < ?',
+        [beforeDate],
+      );
+      await connection.execute(
+        'DELETE FROM source_health_smooth WHERE bucket_date < ?',
         [beforeDate],
       );
     });

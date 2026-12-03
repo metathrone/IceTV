@@ -114,6 +114,10 @@ import {
   pruneSharedCacheBatches,
   SHARED_CACHE_MAX_ENTRIES,
 } from '@/lib/shared-cache-maintenance';
+import {
+  SOURCE_PLAY_FAILURE_SQL,
+  SOURCE_PLAY_SUCCESS_SQL,
+} from '@/lib/source-quality-policy';
 import { SqliteConfigStateStore } from '@/lib/sqlite-config-state-store';
 import { SqliteInviteCodeStore } from '@/lib/sqlite-invite-code-store';
 import { SqliteResourceStore } from '@/lib/sqlite-resource-store';
@@ -187,6 +191,7 @@ import {
 } from './tracking-sql';
 import {
   AdminVideoReviewPage,
+  CategoryHealthRow,
   Favorite,
   IStorage,
   MetadataRecordPage,
@@ -212,6 +217,9 @@ import {
   SourceRouteStatInput,
   SourceRouteStatsBucket,
   SourceRouteStatsItem,
+  SourceSmoothBreakdownItem,
+  SourceSmoothReporterDaily,
+  SourceSmoothReportInput,
   UserMessageState,
   UserMessageStateUpdate,
   VideoReview,
@@ -912,6 +920,20 @@ export class LocalSqliteStorage implements IStorage {
       CREATE INDEX IF NOT EXISTS idx_source_proxy_failures_bucket
         ON source_proxy_failures (bucket_date);
 
+      CREATE TABLE IF NOT EXISTS category_health (
+        category_query TEXT NOT NULL,
+        bucket_date TEXT NOT NULL,
+        ok_count INTEGER NOT NULL DEFAULT 0,
+        empty_count INTEGER NOT NULL DEFAULT 0,
+        error_count INTEGER NOT NULL DEFAULT 0,
+        latency_ms_sum REAL NOT NULL DEFAULT 0,
+        latency_samples INTEGER NOT NULL DEFAULT 0,
+        updated_at INTEGER NOT NULL,
+        PRIMARY KEY (category_query, bucket_date)
+      );
+      CREATE INDEX IF NOT EXISTS idx_category_health_bucket
+        ON category_health (bucket_date);
+
       CREATE TABLE IF NOT EXISTS source_health_search (
         source TEXT NOT NULL,
         bucket_date TEXT NOT NULL,
@@ -932,11 +954,29 @@ export class LocalSqliteStorage implements IStorage {
         reporter TEXT NOT NULL,
         success_count INTEGER NOT NULL DEFAULT 0,
         failure_count INTEGER NOT NULL DEFAULT 0,
+        probe_success_count INTEGER NOT NULL DEFAULT 0,
+        probe_failure_count INTEGER NOT NULL DEFAULT 0,
         updated_at INTEGER NOT NULL,
         PRIMARY KEY (source, bucket_date, reporter)
       );
       CREATE INDEX IF NOT EXISTS idx_source_health_play_bucket
         ON source_health_play (bucket_date);
+
+      CREATE TABLE IF NOT EXISTS source_health_smooth (
+        source TEXT NOT NULL,
+        bucket_date TEXT NOT NULL,
+        reporter TEXT NOT NULL,
+        route_mode TEXT NOT NULL,
+        media_type TEXT NOT NULL,
+        watch_ms INTEGER NOT NULL DEFAULT 0,
+        stall_ms INTEGER NOT NULL DEFAULT 0,
+        stall_count INTEGER NOT NULL DEFAULT 0,
+        unknown_ms INTEGER NOT NULL DEFAULT 0,
+        updated_at INTEGER NOT NULL,
+        PRIMARY KEY (source, bucket_date, reporter, route_mode, media_type)
+      );
+      CREATE INDEX IF NOT EXISTS idx_source_health_smooth_bucket
+        ON source_health_smooth (bucket_date);
 
       CREATE TABLE IF NOT EXISTS user_danmaku_episodes (
         username TEXT NOT NULL,
@@ -984,6 +1024,15 @@ export class LocalSqliteStorage implements IStorage {
     `);
     this.db
       .transaction(() => {
+        const playColumns = this.db
+          .prepare('PRAGMA table_info(source_health_play)')
+          .all() as { name: string }[];
+        for (const column of ['probe_success_count', 'probe_failure_count']) {
+          if (!playColumns.some(({ name }) => name === column))
+            this.db.exec(
+              `ALTER TABLE source_health_play ADD COLUMN ${column} INTEGER NOT NULL DEFAULT 0`,
+            );
+        }
         const cacheColumns = this.db
           .prepare('PRAGMA table_info(shared_cache)')
           .all() as { name: string }[];
@@ -3863,6 +3912,52 @@ export class LocalSqliteStorage implements IStorage {
     return { sessions, buckets, earliestStartedAt };
   }
 
+  async recordCategoryHealth(row: CategoryHealthRow): Promise<void> {
+    this.db
+      .prepare(
+        `INSERT INTO category_health (
+        category_query, bucket_date, ok_count, empty_count, error_count, latency_ms_sum, latency_samples, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(category_query, bucket_date) DO UPDATE SET
+        ok_count = ok_count + excluded.ok_count,
+        empty_count = empty_count + excluded.empty_count,
+        error_count = error_count + excluded.error_count,
+        latency_ms_sum = latency_ms_sum + excluded.latency_ms_sum,
+        latency_samples = latency_samples + excluded.latency_samples,
+        updated_at = excluded.updated_at`,
+      )
+      .run(
+        row.query,
+        row.bucketDate,
+        row.okCount,
+        row.emptyCount,
+        row.errorCount,
+        row.latencyMsSum,
+        row.latencySamples,
+        Date.now(),
+      );
+  }
+
+  async getCategoryHealthDaily(
+    sinceDate: string,
+  ): Promise<CategoryHealthRow[]> {
+    return this.db
+      .prepare(
+        `SELECT category_query AS query, bucket_date AS bucketDate,
+        ok_count AS okCount, empty_count AS emptyCount, error_count AS errorCount,
+        latency_ms_sum AS latencyMsSum, latency_samples AS latencySamples
+      FROM category_health WHERE bucket_date >= ?
+      ORDER BY bucket_date ASC, category_query ASC`,
+      )
+      .all(sinceDate) as CategoryHealthRow[];
+  }
+
+  async purgeCategoryHealthBefore(beforeDate: string): Promise<void> {
+    this.db
+      .prepare('DELETE FROM category_health WHERE bucket_date < ?')
+      .run(beforeDate);
+  }
+
   async recordSourceHealthSearchBatch(
     rows: SourceHealthSearchDelta[],
   ): Promise<void> {
@@ -3907,21 +4002,84 @@ export class LocalSqliteStorage implements IStorage {
     this.db
       .prepare(
         `INSERT INTO source_health_play (
-      source, bucket_date, reporter, success_count, failure_count, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?)
+      source, bucket_date, reporter, success_count, failure_count, probe_success_count, probe_failure_count, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(source, bucket_date, reporter) DO UPDATE SET
       success_count = success_count + excluded.success_count,
       failure_count = failure_count + excluded.failure_count,
+      probe_success_count = probe_success_count + excluded.probe_success_count,
+      probe_failure_count = probe_failure_count + excluded.probe_failure_count,
       updated_at = excluded.updated_at`,
       )
       .run(
         source,
         input.bucketDate,
         reporter,
-        input.success ? 1 : 0,
-        input.success ? 0 : 1,
+        !input.probe && input.success ? 1 : 0,
+        !input.probe && !input.success ? 1 : 0,
+        input.probe && input.success ? 1 : 0,
+        input.probe && !input.success ? 1 : 0,
         Date.now(),
       );
+  }
+
+  async recordSourceSmoothReport(
+    input: SourceSmoothReportInput,
+  ): Promise<void> {
+    this.db
+      .prepare(
+        `INSERT INTO source_health_smooth (
+      source, bucket_date, reporter, route_mode, media_type,
+      watch_ms, stall_ms, stall_count, unknown_ms, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(source, bucket_date, reporter, route_mode, media_type) DO UPDATE SET
+      watch_ms = watch_ms + excluded.watch_ms,
+      stall_ms = stall_ms + excluded.stall_ms,
+      stall_count = stall_count + excluded.stall_count,
+      unknown_ms = unknown_ms + excluded.unknown_ms,
+      updated_at = excluded.updated_at`,
+      )
+      .run(
+        input.source,
+        input.bucketDate,
+        input.reporter,
+        input.routeMode,
+        input.mediaType,
+        input.watchMs,
+        input.stallMs,
+        input.stallCount,
+        input.unknownMs,
+        Date.now(),
+      );
+  }
+
+  async getSourceSmoothReporterDaily(
+    sinceDate: string,
+  ): Promise<SourceSmoothReporterDaily[]> {
+    return this.db
+      .prepare(
+        `SELECT source, bucket_date AS bucketDate, reporter,
+      SUM(watch_ms) AS watchMs, SUM(stall_ms) AS stallMs, SUM(stall_count) AS stallCount
+      FROM source_health_smooth WHERE bucket_date >= ?
+      GROUP BY source, bucket_date, reporter
+      ORDER BY bucket_date ASC, source ASC, reporter ASC`,
+      )
+      .all(sinceDate) as SourceSmoothReporterDaily[];
+  }
+
+  async getSourceSmoothBreakdown(
+    sinceDate: string,
+  ): Promise<SourceSmoothBreakdownItem[]> {
+    return this.db
+      .prepare(
+        `SELECT source, route_mode AS routeMode, media_type AS mediaType,
+      SUM(watch_ms) AS watchMs, SUM(stall_ms) AS stallMs, SUM(stall_count) AS stallCount,
+      SUM(unknown_ms) AS unknownMs, COUNT(*) AS reporterDays
+      FROM source_health_smooth WHERE bucket_date >= ?
+      GROUP BY source, route_mode, media_type
+      ORDER BY source ASC, route_mode ASC, media_type ASC`,
+      )
+      .all(sinceDate) as SourceSmoothBreakdownItem[];
   }
 
   async getSourceHealthSearchDaily(
@@ -3944,8 +4102,8 @@ export class LocalSqliteStorage implements IStorage {
     return this.db
       .prepare(
         `SELECT source, bucket_date AS bucketDate,
-      SUM(CASE WHEN success_count > 0 THEN 1 ELSE 0 END) AS successReporterDays,
-      SUM(CASE WHEN success_count = 0 AND failure_count > 0 THEN 1 ELSE 0 END) AS failureReporterDays
+      SUM(CASE WHEN ${SOURCE_PLAY_SUCCESS_SQL} THEN 1 ELSE 0 END) AS successReporterDays,
+      SUM(CASE WHEN ${SOURCE_PLAY_FAILURE_SQL} THEN 1 ELSE 0 END) AS failureReporterDays
     FROM source_health_play WHERE bucket_date >= ?
     GROUP BY source, bucket_date
     ORDER BY bucket_date ASC, source ASC`,
@@ -3959,9 +4117,9 @@ export class LocalSqliteStorage implements IStorage {
     return this.db
       .prepare(
         `SELECT source,
-      SUM(CASE WHEN success_count > 0 THEN 1 ELSE 0 END) AS successReporterDays,
-      SUM(CASE WHEN success_count = 0 AND failure_count > 0 THEN 1 ELSE 0 END) AS failureReporterDays,
-      MAX(CASE WHEN success_count > 0 THEN bucket_date ELSE NULL END) AS lastSuccessDate
+      SUM(CASE WHEN ${SOURCE_PLAY_SUCCESS_SQL} THEN 1 ELSE 0 END) AS successReporterDays,
+      SUM(CASE WHEN ${SOURCE_PLAY_FAILURE_SQL} THEN 1 ELSE 0 END) AS failureReporterDays,
+      MAX(CASE WHEN ${SOURCE_PLAY_SUCCESS_SQL} THEN bucket_date ELSE NULL END) AS lastSuccessDate
     FROM source_health_play WHERE bucket_date >= ?
     GROUP BY source
     ORDER BY source ASC`,
@@ -3976,6 +4134,9 @@ export class LocalSqliteStorage implements IStorage {
         .run(beforeDate);
       this.db
         .prepare('DELETE FROM source_health_play WHERE bucket_date < ?')
+        .run(beforeDate);
+      this.db
+        .prepare('DELETE FROM source_health_smooth WHERE bucket_date < ?')
         .run(beforeDate);
     })();
   }

@@ -2,6 +2,7 @@
 
 import {
   type DragEndEvent,
+  type DragStartEvent,
   closestCenter,
   DndContext,
   PointerSensor,
@@ -14,15 +15,14 @@ import {
   restrictToVerticalAxis,
 } from '@dnd-kit/modifiers';
 import {
-  arrayMove,
   SortableContext,
   verticalListSortingStrategy,
 } from '@dnd-kit/sortable';
-import { SearchX, Video } from 'lucide-react';
+import { AlertTriangle, SearchX, Video } from 'lucide-react';
 import { usePathname, useRouter, useSearchParams } from 'next/navigation';
 import { useCallback, useEffect, useMemo, useState } from 'react';
 
-import { ListEmptyState } from '@/components/ListState';
+import { ListEmptyState, ListLoadingState } from '@/components/ListState';
 import ConfirmModal from '@/components/modals/ConfirmModal';
 import Select from '@/components/Select';
 import {
@@ -30,19 +30,30 @@ import {
   useRefreshAdminAlerts,
 } from '@/features/admin/components/AdminAlertsProvider';
 import AdminListToolbar from '@/features/admin/components/AdminListToolbar';
+import {
+  AdminFloatingDock,
+  AdminSaveBarPanel,
+} from '@/features/admin/components/AdminSaveBar';
 import AdminSearchField from '@/features/admin/components/AdminSearchField';
+import AdminSelectionBar from '@/features/admin/components/AdminSelectionBar';
 import { BatchSourceMenu } from '@/features/admin/components/tabs/video-source/BatchSourceMenu';
 import { SortableSourceRow } from '@/features/admin/components/tabs/video-source/SortableSourceRow';
 import {
+  getProxyStutterNotice,
   isSourceCleanupCandidate,
   sortByHealth,
 } from '@/features/admin/components/tabs/video-source/sourceHealthView';
 import { buildSourceRouteViews } from '@/features/admin/components/tabs/video-source/sourceRouteView';
+import {
+  SOURCE_ROW_HEADER_CLASS,
+  SourceColumnHeaders,
+} from '@/features/admin/components/tabs/video-source/sourceRowColumns';
 import { SourceValidationModal } from '@/features/admin/components/tabs/video-source/SourceValidationModal';
 import { VideoSourceAddForm } from '@/features/admin/components/tabs/video-source/VideoSourceAddForm';
 import { VideoSourceEditForm } from '@/features/admin/components/tabs/video-source/VideoSourceEditForm';
 import { useAdminSourceActions } from '@/features/admin/hooks/useAdminSourceActions';
 import { useLoadingState } from '@/features/admin/hooks/useLoadingState';
+import { useSortDraft } from '@/features/admin/hooks/useSortDraft';
 import { useSourceBatchOperation } from '@/features/admin/hooks/useSourceBatchOperation';
 import {
   SOURCE_INSIGHT_DAYS,
@@ -59,6 +70,7 @@ import {
   checkboxStyles,
 } from '@/features/admin/lib/buttonStyles';
 import { ADMIN_LIST_EMPTY_CLASS } from '@/features/admin/lib/list-layout';
+import { moveSelectedKeys } from '@/features/admin/lib/move-selected-keys';
 import { DataSource } from '@/features/admin/types/internal';
 import { useModalState } from '@/hooks/useModalState';
 import {
@@ -80,13 +92,17 @@ function isSourceHealthFilter(value: string): value is SourceHealthFilter {
 }
 const SOURCE_FOCUS_HIGHLIGHT_MS = 4000;
 type SourceSortMode = 'manual' | 'quality';
+const NO_SOURCES: DataSource[] = [];
+const getSourceKey = (source: DataSource) => source.key;
 
 const VideoSourceConfig = ({
   config,
   refreshConfig,
+  onOrderDirtyChange,
 }: {
   config: AdminConfig | null;
   refreshConfig: () => Promise<void>;
+  onOrderDirtyChange?: (dirty: boolean) => void;
 }) => {
   const [batchError, setBatchError] = useState('');
   const [batchPending, setBatchPending] = useState(false);
@@ -97,7 +113,16 @@ const VideoSourceConfig = ({
     endpoint: '/api/admin/source',
     refreshConfig,
   });
-  const [sources, setSources] = useState<DataSource[]>([]);
+  const {
+    items: sources,
+    orderChanged,
+    setOrder,
+    resetOrder,
+  } = useSortDraft(
+    config?.SourceConfig ?? NO_SOURCES,
+    getSourceKey,
+    onOrderDirtyChange,
+  );
   const {
     routeStats,
     proxyFailures,
@@ -105,6 +130,10 @@ const VideoSourceConfig = ({
     refresh: refreshSourceInsights,
   } = useSourceInsights(config, Boolean(config?.SourceConfig));
   const sourceUsage = useSourceUsage(Boolean(config?.SourceConfig));
+  const proxyStutterNotice = useMemo(
+    () => getProxyStutterNotice(sourceHealth.values()),
+    [sourceHealth],
+  );
   const sourceRouteStats = useMemo(
     () => buildSourceRouteViews(routeStats, proxyFailures),
     [routeStats, proxyFailures],
@@ -205,7 +234,7 @@ const VideoSourceConfig = ({
   const [showAddForm, setShowAddForm] = useState(false);
   const [editingSource, setEditingSource] = useState<DataSource | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<DataSource | null>(null);
-  const [orderChanged, setOrderChanged] = useState(false);
+  const [groupDragKey, setGroupDragKey] = useState<string | null>(null);
   const [newSource, setNewSource] = useState<DataSource>({
     name: '',
     key: '',
@@ -244,30 +273,6 @@ const VideoSourceConfig = ({
   );
 
   useEffect(() => {
-    if (!config?.SourceConfig) return;
-    const remote = config.SourceConfig;
-
-    setSources((prev) => {
-      if (prev.length === 0) {
-        setOrderChanged(false);
-        return remote;
-      }
-
-      const remoteMap = new Map(remote.map((s) => [s.key, s]));
-      const remoteKeys = new Set(remote.map((s) => s.key));
-
-      const merged = prev
-        .filter((s) => remoteKeys.has(s.key))
-        .map((s) => remoteMap.get(s.key)!);
-
-      const localKeys = new Set(prev.map((s) => s.key));
-      remote.forEach((s) => {
-        if (!localKeys.has(s.key)) merged.push(s);
-      });
-
-      return merged;
-    });
-
     setSelectedSources(new Set());
   }, [config]);
 
@@ -374,13 +379,25 @@ const VideoSourceConfig = ({
     }).catch((error) => setFormError(getErrorMessage(error, '操作失败')));
   };
 
+  const handleDragStart = ({ active }: DragStartEvent) => {
+    const key = String(active.id);
+    setGroupDragKey(
+      selectedSources.has(key) && selectedSources.size > 1 ? key : null,
+    );
+  };
+
   const handleDragEnd = (event: DragEndEvent) => {
+    setGroupDragKey(null);
     const { active, over } = event;
     if (isSortingLocked || !over || active.id === over.id) return;
-    const oldIndex = sources.findIndex((s) => s.key === active.id);
-    const newIndex = sources.findIndex((s) => s.key === over.id);
-    setSources((prev) => arrayMove(prev, oldIndex, newIndex));
-    setOrderChanged(true);
+    setOrder(
+      moveSelectedKeys(
+        sources.map(getSourceKey),
+        String(active.id),
+        String(over.id),
+        selectedSources,
+      ),
+    );
   };
 
   const handleSaveOrder = () => {
@@ -388,9 +405,7 @@ const VideoSourceConfig = ({
     withLoading('saveSourceOrder', () =>
       callSourceApi({ action: 'sort', order }),
     )
-      .then(() => {
-        setOrderChanged(false);
-      })
+      .then(resetOrder)
       .catch((error) => setActionError(getErrorMessage(error, '操作失败')));
   };
 
@@ -478,11 +493,7 @@ const VideoSourceConfig = ({
   });
 
   if (!config) {
-    return (
-      <div className='text-center text-gray-500 dark:text-gray-400'>
-        加载中...
-      </div>
-    );
+    return <ListLoadingState className={ADMIN_LIST_EMPTY_CLASS} />;
   }
 
   const isAnyBatchLoading =
@@ -547,6 +558,7 @@ const VideoSourceConfig = ({
                 { value: 'auto', label: '自动' },
                 { value: 'browser', label: '直连' },
                 { value: 'server', label: '代理' },
+                { value: 'relay', label: '清单中转' },
               ]}
               showSelectedIcon={false}
               ariaLabel='筛选视频源线路'
@@ -602,64 +614,45 @@ const VideoSourceConfig = ({
       />
 
       <div
-        className='overflow-hidden rounded-xl ring-1 ring-gray-200 dark:ring-white/[0.06] [&:has([role=listbox])]:overflow-visible [&:has([role=menu])]:overflow-visible'
+        className='overflow-hidden rounded-xl ring-1 ring-gray-200 dark:ring-white/[0.06] [&:has([role=listbox])]:overflow-visible'
         data-list='source-list'
       >
-        <div className='flex h-10 items-center gap-3 rounded-t-xl bg-gray-50 px-3 text-xs text-gray-500 dark:bg-white/[0.03] dark:text-gray-400'>
-          <input
-            type='checkbox'
-            aria-label='全选当前视频源'
-            disabled={visibleRows.length === 0}
-            checked={selectAll}
-            onChange={(e) => handleSelectAll(e.target.checked)}
-            className={checkboxStyles}
-          />
-          <span className='tabular-nums'>
-            {selectedSources.size > 0
-              ? `已选 ${selectedSources.size} 个`
-              : `共 ${visibleRows.length} 个`}
-          </span>
-          <div className='ml-auto'>
-            {selectedSources.size > 0 && (
-              <BatchSourceMenu
-                selectedCount={selectedSources.size}
-                isEnableLoading={isLoading('batchSource_batch_enable')}
-                isDisableLoading={isLoading('batchSource_batch_disable')}
-                isDeleteLoading={isLoading('batchSource_batch_delete')}
-                isValidationLoading={isValidating}
-                isBrowserRouteLoading={isLoading(
-                  'batchSource_batch_set_proxy_mode_browser',
-                )}
-                isServerRouteLoading={isLoading(
-                  'batchSource_batch_set_proxy_mode_server',
-                )}
-                isAutoRouteLoading={isLoading(
-                  'batchSource_batch_set_proxy_mode_auto',
-                )}
-                isAdminOnlyLoading={isLoading(
-                  'batchSource_batch_set_admin_only_on',
-                )}
-                isPublicLoading={isLoading(
-                  'batchSource_batch_set_admin_only_off',
-                )}
-                onEnable={() => requestBatchOperation('batch_enable')}
-                onDisable={() => requestBatchOperation('batch_disable')}
-                onDelete={() => requestBatchOperation('batch_delete')}
-                onValidate={handleBatchValidation}
-                onSetProxyMode={(proxyMode) =>
-                  requestBatchOperation('batch_set_proxy_mode', { proxyMode })
-                }
-                onSetAdminOnly={(adminOnly) =>
-                  requestBatchOperation('batch_set_admin_only', { adminOnly })
-                }
-              />
+        <div className={SOURCE_ROW_HEADER_CLASS}>
+          <div className='flex h-6 min-w-0 flex-1 items-center gap-3'>
+            <input
+              type='checkbox'
+              aria-label='全选当前视频源'
+              disabled={visibleRows.length === 0}
+              checked={selectAll}
+              onChange={(e) => handleSelectAll(e.target.checked)}
+              className={`shrink-0 ${checkboxStyles}`}
+            />
+            <span className='shrink-0 tabular-nums'>
+              共 {visibleRows.length} 个
+            </span>
+            {/* 放进定高表头，健康数据晚到时不推动列表 */}
+            {proxyStutterNotice && (
+              <p
+                role='status'
+                title={proxyStutterNotice}
+                className='flex min-w-0 items-center gap-1.5 text-amber-700 dark:text-amber-300'
+              >
+                <AlertTriangle
+                  aria-hidden='true'
+                  className='h-3.5 w-3.5 shrink-0'
+                />
+                <span className='truncate'>{proxyStutterNotice}</span>
+              </p>
             )}
           </div>
+          <SourceColumnHeaders />
         </div>
         <DndContext
           sensors={sensors}
           collisionDetection={closestCenter}
+          onDragStart={handleDragStart}
           onDragEnd={handleDragEnd}
+          onDragCancel={() => setGroupDragKey(null)}
           autoScroll={true}
           modifiers={[restrictToVerticalAxis, restrictToParentElement]}
         >
@@ -686,6 +679,11 @@ const VideoSourceConfig = ({
                   key={source.key}
                   source={source}
                   isSelected={selectedSources.has(source.key)}
+                  isFollowingGroupDrag={
+                    groupDragKey !== null &&
+                    groupDragKey !== source.key &&
+                    selectedSources.has(source.key)
+                  }
                   validationStatus={getValidationStatus(source.key)}
                   sourceRouteStats={sourceRouteStats[source.key] || null}
                   sourceHealth={sourceHealth.get(source.key) || null}
@@ -717,20 +715,60 @@ const VideoSourceConfig = ({
         </DndContext>
       </div>
 
-      {orderChanged && (
-        <div className='flex justify-end'>
-          <button
-            onClick={handleSaveOrder}
-            disabled={isLoading('saveSourceOrder')}
-            className={`px-3 py-1.5 text-sm ${
-              isLoading('saveSourceOrder')
-                ? buttonStyles.disabled
-                : buttonStyles.primary
-            }`}
-          >
-            {isLoading('saveSourceOrder') ? '保存中...' : '保存排序'}
-          </button>
-        </div>
+      {(selectedSources.size > 0 || orderChanged) && (
+        <AdminFloatingDock>
+          {selectedSources.size > 0 && (
+            <AdminSelectionBar
+              message={`已选 ${selectedSources.size} 个视频源`}
+              onClear={clearSelection}
+            >
+              <BatchSourceMenu
+                selectedCount={selectedSources.size}
+                isEnableLoading={isLoading('batchSource_batch_enable')}
+                isDisableLoading={isLoading('batchSource_batch_disable')}
+                isDeleteLoading={isLoading('batchSource_batch_delete')}
+                isValidationLoading={isValidating}
+                isBrowserRouteLoading={isLoading(
+                  'batchSource_batch_set_proxy_mode_browser',
+                )}
+                isServerRouteLoading={isLoading(
+                  'batchSource_batch_set_proxy_mode_server',
+                )}
+                isRelayRouteLoading={isLoading(
+                  'batchSource_batch_set_proxy_mode_relay',
+                )}
+                isAutoRouteLoading={isLoading(
+                  'batchSource_batch_set_proxy_mode_auto',
+                )}
+                isAdminOnlyLoading={isLoading(
+                  'batchSource_batch_set_admin_only_on',
+                )}
+                isPublicLoading={isLoading(
+                  'batchSource_batch_set_admin_only_off',
+                )}
+                onEnable={() => requestBatchOperation('batch_enable')}
+                onDisable={() => requestBatchOperation('batch_disable')}
+                onDelete={() => requestBatchOperation('batch_delete')}
+                onValidate={handleBatchValidation}
+                onSetProxyMode={(proxyMode) =>
+                  requestBatchOperation('batch_set_proxy_mode', { proxyMode })
+                }
+                onSetAdminOnly={(adminOnly) =>
+                  requestBatchOperation('batch_set_admin_only', { adminOnly })
+                }
+              />
+            </AdminSelectionBar>
+          )}
+          {orderChanged && (
+            <AdminSaveBarPanel
+              message='排序已更改'
+              saveLabel='保存排序'
+              saving={isLoading('saveSourceOrder')}
+              onSave={handleSaveOrder}
+              onDiscard={resetOrder}
+            />
+          )}
+        </AdminFloatingDock>
       )}
 
       <SourceValidationModal

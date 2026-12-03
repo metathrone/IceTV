@@ -1,6 +1,7 @@
 import { act, fireEvent, render, screen } from '@testing-library/react';
 
 import { DanmakuTab } from '@/features/play/components/EpisodeSelector/DanmakuTab';
+import { ExternalDanmakuContext } from '@/features/play/lib/danmaku/external-context';
 import {
   buildDanmakuScopeKey,
   readDanmakuOffset,
@@ -13,6 +14,19 @@ jest.mock(
   }),
 );
 
+jest.mock('@/features/play/components/EpisodeSelector/MyDanmakuList', () => ({
+  MyDanmakuList: ({ onBack }: { onBack: () => void }) => (
+    <button type='button' onClick={onBack}>
+      测试返回
+    </button>
+  ),
+}));
+
+const mockRuntimeConfig = jest.fn();
+jest.mock('@/lib/runtime-config', () => ({
+  getRuntimeConfig: () => mockRuntimeConfig(),
+}));
+
 const props = {
   source: 'test',
   videoId: 'video',
@@ -23,6 +37,49 @@ const props = {
 describe('DanmakuTab reload controls', () => {
   beforeEach(() => {
     localStorage.clear();
+    mockRuntimeConfig.mockReturnValue(undefined);
+  });
+
+  it('短剧隐藏外部匹配，保留站内弹幕重载和管理', async () => {
+    mockRuntimeConfig.mockReturnValue({ ENABLE_USER_DANMAKU: true });
+    const onReload = jest.fn().mockResolvedValue({ status: 'empty' });
+    render(
+      <ExternalDanmakuContext.Provider value={false}>
+        <DanmakuTab {...props} onReload={onReload} />
+      </ExternalDanmakuContext.Provider>,
+    );
+    expect(screen.queryByText('测试选集')).not.toBeInTheDocument();
+    expect(
+      screen.getByRole('heading', { name: '站内弹幕' }),
+    ).toBeInTheDocument();
+    await act(async () =>
+      fireEvent.click(screen.getByRole('button', { name: '重载弹幕' })),
+    );
+    expect(onReload).toHaveBeenCalledWith({ refreshData: true });
+    fireEvent.click(screen.getByRole('button', { name: '管理' }));
+    expect(
+      screen.getByRole('button', { name: '测试返回' }),
+    ).toBeInTheDocument();
+  });
+
+  it('opens my danmaku as a full panel view and returns to settings', () => {
+    mockRuntimeConfig.mockReturnValue({ ENABLE_USER_DANMAKU: true });
+    render(<DanmakuTab {...props} />);
+    fireEvent.click(screen.getByRole('button', { name: '管理' }));
+    expect(
+      screen.queryByRole('heading', { name: '弹幕匹配' }),
+    ).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: '测试返回' }));
+    expect(
+      screen.getByRole('heading', { name: '弹幕匹配', level: 3 }),
+    ).toBeInTheDocument();
+  });
+
+  it('hides the my danmaku entry when user danmaku is disabled', () => {
+    render(<DanmakuTab {...props} />);
+    expect(
+      screen.queryByRole('button', { name: '管理' }),
+    ).not.toBeInTheDocument();
   });
 
   it('reloads data explicitly and disables repeated clicks while pending', async () => {

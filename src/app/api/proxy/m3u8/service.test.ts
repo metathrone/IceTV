@@ -8,6 +8,7 @@ import {
   readRelayHostFailure,
   recordRelayHostResult,
 } from '@/features/play/lib/relayHostHealth.server';
+import { requireActiveUser } from '@/lib/api-auth';
 import { db } from '@/lib/db';
 import {
   fetchResponseThroughProxy,
@@ -15,6 +16,11 @@ import {
 } from '@/lib/http-proxy-json';
 import { recordSourceProxyFailure } from '@/lib/source-proxy-failures.server';
 
+jest.mock('@/lib/api-auth', () => ({
+  getOptionalActiveUser: jest.fn().mockResolvedValue(null),
+  isGuardFailure: (result: object) => 'response' in result,
+  requireActiveUser: jest.fn(),
+}));
 jest.mock('@/lib/source-proxy-failures.server', () => ({
   recordSourceProxyFailure: jest.fn(),
 }));
@@ -153,6 +159,64 @@ describe('m3u8 upstream identity', () => {
     },
   );
 
+  it.each([false, true])(
+    '等待旧 loader 退出的新消费者可立即取消（skipCache=%s）',
+    async (skipCache) => {
+      let started!: () => void;
+      const ready = new Promise<void>((resolve) => {
+        started = resolve;
+      });
+      let finish!: (response: Response) => void;
+      let upstreamSignal!: AbortSignal;
+      mockFetch.mockReset().mockImplementation((_url, init) => {
+        upstreamSignal = init.signal;
+        started();
+        return new Promise<Response>((resolve) => {
+          finish = resolve;
+        });
+      });
+      const url = `https://cdn.example/slow-exit/${skipCache}.m3u8`;
+      const context = {
+        startedAt: Date.now(),
+        proxyMode: 'server-proxy',
+        userAction: null,
+        userInitiated: false,
+      };
+      const a = new AbortController();
+      const first = loadM3U8Data(url, 'test', SOURCE, false, skipCache, {
+        ...context,
+        signal: a.signal,
+      });
+      const firstCancelled = expect(first).rejects.toMatchObject({
+        name: 'AbortError',
+      });
+      await ready;
+      a.abort();
+      await firstCancelled;
+      expect(upstreamSignal.aborted).toBe(true);
+
+      const b = new AbortController();
+      const reason = Object.assign(new Error('client disconnected'), {
+        name: 'ResponseAborted',
+      });
+      const second = loadM3U8Data(url, 'test', SOURCE, false, skipCache, {
+        ...context,
+        signal: b.signal,
+      });
+      const secondCancelled = expect(second).rejects.toBe(reason);
+      b.abort(reason);
+      try {
+        // 旧 loader 此时尚未退出，B 已经结束等待。
+        await secondCancelled;
+        expect(mockFetch).toHaveBeenCalledTimes(1);
+      } finally {
+        finish(new Response(mediaPlaylist('late.ts')));
+        await new Promise<void>((resolve) => setImmediate(resolve));
+      }
+      expect(mockFetch).toHaveBeenCalledTimes(1);
+    },
+  );
+
   it('shares raw results and in-flight loads across sticky contexts without a proxy pool', async () => {
     const url = 'https://cdn.example/sticky-shared/master.m3u8';
     let finish!: (value: Response) => void;
@@ -202,6 +266,7 @@ describe('m3u8 upstream identity', () => {
     const request = (warm: boolean) =>
       ({
         url: `http://localhost/api/proxy/m3u8?url=${encodeURIComponent(url)}&source=${SOURCE}`,
+        signal: new AbortController().signal,
         headers: new Headers(warm ? { 'X-IceTV-Warm-Only': '1' } : {}),
       }) as NextRequest;
     const authorize = (proxyPoolStickyKey: string) =>
@@ -303,6 +368,7 @@ describe('m3u8 upstream identity', () => {
       const url = `https://cdn.example/identity/${via}.m3u8?token=test`;
       const response = await GET({
         url: `http://localhost/api/proxy/m3u8?url=${encodeURIComponent(url)}`,
+        signal: new AbortController().signal,
         headers: new Headers({ 'x-real-ip': '203.0.113.8' }),
       } as NextRequest);
 
@@ -382,6 +448,7 @@ describe('m3u8 upstream identity', () => {
       try {
         const response = await handler({
           url,
+          signal: new AbortController().signal,
           headers: new Headers(),
         } as NextRequest);
         expect(response.status).toBe(200);
@@ -424,6 +491,7 @@ describe('warm-only m3u8', () => {
   const request = (url: string, warm = true, live = false) =>
     ({
       url: `http://localhost/api/proxy/m3u8?url=${encodeURIComponent(url)}&source=${SOURCE}${live ? '&icetv-live=1' : ''}`,
+      signal: new AbortController().signal,
       headers: new Headers(warm ? { 'X-IceTV-Warm-Only': '1' } : {}),
     }) as NextRequest;
   const upstream = (content = mediaPlaylist('seg.ts'), finalUrl = '') => {
@@ -490,7 +558,10 @@ describe('warm-only m3u8', () => {
     expect((await GET(request(url))).status).toBe(204);
     expect(mockAuthorization).toHaveBeenCalled();
     expect(mockQuota).toHaveBeenCalledTimes(1);
-    expect(mockValidate).toHaveBeenCalledWith(url);
+    expect(mockValidate).toHaveBeenCalledWith(url, {
+      signal: expect.any(AbortSignal),
+      timeoutMs: 30_000,
+    });
     expect(mockFetch).not.toHaveBeenCalled();
     expect(mockRewrite).not.toHaveBeenCalled();
   });
@@ -598,6 +669,39 @@ describe('relay host failures', () => {
     }));
     (recordSourceProxyFailure as jest.Mock).mockClear();
   });
+
+  it.each([
+    'UND_ERR_CONNECT_TIMEOUT',
+    'UND_ERR_HEADERS_TIMEOUT',
+    'UND_ERR_BODY_TIMEOUT',
+  ])(
+    'returns 504 for wrapped %s without cooling the host or leaking error details',
+    async (code) => {
+      const url = `https://timeout-${code.toLowerCase()}.example/a.m3u8`;
+      mockFetch.mockRejectedValueOnce(
+        Object.assign(new TypeError('fetch failed'), {
+          cause: { code, message: 'private upstream context' },
+        }),
+      );
+      const response = await GET(request(url));
+      expect(response.status).toBe(504);
+      expect(response.headers.get('X-IceTV-Relay-Failure')).toBeNull();
+      expect(await response.json()).toEqual({
+        error: 'Upstream request timed out',
+        code: 'UPSTREAM_TIMEOUT',
+        reason: 'upstream-timeout',
+        stage: 'upstream',
+        source: SOURCE,
+      });
+      expect(recordSourceProxyFailure).toHaveBeenCalledWith(
+        expect.objectContaining({ source: SOURCE, reason: 'upstream-timeout' }),
+      );
+      expect(await readRelayHostFailure(url, false)).toBeNull();
+      mockFetch.mockResolvedValueOnce(new Response(mediaPlaylist('ok.ts')));
+      expect((await GET(request(url))).status).toBe(200);
+      expect(mockFetch).toHaveBeenCalledTimes(2);
+    },
+  );
 
   it.each([444, 'socket', 'tls', 'empty'])(
     'remembers %s across URL and users, returning explicit host reason without refetching',
@@ -908,4 +1012,29 @@ describe('m3u8 cache ttl', () => {
     clock.mockReturnValue(START + 120_000);
     expect(peekM3U8Cache(url, SOURCE)).toBeNull();
   });
+});
+
+it('passes probe authentication into manifest authorization and preserves denial', async () => {
+  const auth = { username: 'viewer', role: 'user', isOwner: false };
+  (requireActiveUser as jest.Mock).mockResolvedValueOnce(auth);
+  mockAuthorization.mockResolvedValueOnce({
+    authorized: false,
+    response: new Response(null, { status: 403 }),
+  });
+  const { NextRequest: RequestClass } =
+    require('next/server') as typeof import('next/server');
+  const request = new RequestClass(
+    'http://localhost/api/proxy/m3u8?url=https://up.example/master.m3u8',
+    { headers: { 'X-IceTV-Probe': '1' } },
+  );
+  const response = await GET(request);
+  expect(response.status).toBe(403);
+  await response.json();
+  expect(requireActiveUser).toHaveBeenCalledTimes(1);
+  expect(mockAuthorization).toHaveBeenLastCalledWith(
+    expect.anything(),
+    'm3u8',
+    'https://up.example/master.m3u8',
+    auth,
+  );
 });

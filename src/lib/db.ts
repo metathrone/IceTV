@@ -25,6 +25,9 @@ import {
   SourceRouteStatInput,
   SourceRouteStatsBucket,
   SourceRouteStatsItem,
+  SourceSmoothBreakdownItem,
+  SourceSmoothReporterDaily,
+  SourceSmoothReportInput,
   UserMessageState,
   VideoReview,
   WorkReviewSummary,
@@ -1263,6 +1266,22 @@ class DbManager {
     return (await this.getStorage()).getPlaybackAnnualData(...args);
   }
 
+  async recordCategoryHealth(
+    ...args: Parameters<IStorage['recordCategoryHealth']>
+  ): Promise<void> {
+    await (await this.getStorage()).recordCategoryHealth(...args);
+  }
+
+  async getCategoryHealthDaily(
+    ...args: Parameters<IStorage['getCategoryHealthDaily']>
+  ): ReturnType<IStorage['getCategoryHealthDaily']> {
+    return (await this.getStorage()).getCategoryHealthDaily(...args);
+  }
+
+  async purgeCategoryHealthBefore(beforeDate: string): Promise<void> {
+    await (await this.getStorage()).purgeCategoryHealthBefore(beforeDate);
+  }
+
   async recordSourceHealthSearchBatch(
     rows: SourceHealthSearchDelta[],
   ): Promise<void> {
@@ -1273,6 +1292,24 @@ class DbManager {
   async recordSourcePlayReport(input: SourcePlayReportInput): Promise<void> {
     const storage = await this.getStorage();
     await storage.recordSourcePlayReport(input);
+  }
+
+  async recordSourceSmoothReport(
+    input: SourceSmoothReportInput,
+  ): Promise<void> {
+    await (await this.getStorage()).recordSourceSmoothReport(input);
+  }
+
+  async getSourceSmoothReporterDaily(
+    sinceDate: string,
+  ): Promise<SourceSmoothReporterDaily[]> {
+    return (await this.getStorage()).getSourceSmoothReporterDaily(sinceDate);
+  }
+
+  async getSourceSmoothBreakdown(
+    sinceDate: string,
+  ): Promise<SourceSmoothBreakdownItem[]> {
+    return (await this.getStorage()).getSourceSmoothBreakdown(sinceDate);
   }
 
   async getSourceHealthSearchDaily(

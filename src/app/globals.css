@@ -1183,9 +1183,12 @@ div[data-media-provider] video {
    ========================================================================== */
 
 /* --- 播放器容器圆角：跟随外层容器（移动端通栏无圆角，桌面 rounded-xl） --- */
+/* 视频与内部图层（z-index 10–120）须关在播放器内，否则会盖住其后的站内状态遮罩，加载期只剩黑屏；
+   网页全屏时根节点移到 body 并带默认 z-index 9999，隔离随根节点走，不影响覆盖整页 */
 .art-video-player {
   border-radius: inherit !important;
   overflow: hidden !important;
+  isolation: isolate;
 }
 
 /* --- 缓冲指示与中央播放按钮：与站内 Spinner 同款，移动端缩小 --- */
@@ -1209,9 +1212,19 @@ div[data-media-provider] video {
   height: 32px;
 }
 
-/* 站内状态遮罩（PlayerStateOverlay）与播放器同级，显示期间隐藏内置缓冲指示，避免叠出两个转圈 */
-div:has(> [data-player-overlay]) .art-loading {
+/* 遮罩退场时仍保留挂载，按 aria-hidden 排除，避免继续隐藏内置缓冲指示；
+   原生全屏只有播放器子树可见，须保留内置指示，其余遮罩可见时避免双转圈 */
+[data-player-video]:has([data-player-overlay]:not([aria-hidden]))
+  .art-video-player:not(.art-fullscreen)
+  .art-loading {
   visibility: hidden !important;
+}
+
+/* 续播 seek 结束时 ArtPlayer 亮出中央播放按钮，起播后再放大淡出，会透过退场中的遮罩露出；
+   遮罩挂载期间（含退场）不显示也不过渡，卸载后若仍暂停（如自动播放受限）照常淡入 */
+[data-player-video]:has([data-player-overlay]) .art-video-player .art-state {
+  opacity: 0 !important;
+  transition: none !important;
 }
 
 /* --- 右键菜单 --- */
@@ -1483,6 +1496,12 @@ div:has(> [data-player-overlay]) .art-loading {
   top: -28px !important;
 }
 
+.art-control-heatmap svg {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
 .art-progress:hover .art-control-progress-inner {
   height: 6px !important;
 }
@@ -1539,8 +1558,9 @@ div:has(> [data-player-overlay]) .art-loading {
   bottom: calc(var(--art-control-height) + 27px) !important;
 }
 
-/* 手机竖屏播放器矮于面板，播放器裁切溢出部分；限高后在面板内滚动，顶部留 8px */
-.art-video-player.art-mobile .art-settings {
+/* 播放器矮于面板时（手机竖屏、窄窗口）播放器会裁切溢出部分；限高后在面板内滚动，顶部留 8px。
+   不按 .art-mobile 限定：它只看 UA，iPad Safari 与手机「桌面版网站」都拿到桌面 UA */
+.art-video-player .art-settings {
   max-height: calc(100% - var(--art-control-height) - 35px) !important;
   overflow: hidden auto !important;
 }
@@ -1623,6 +1643,47 @@ div:has(> [data-player-overlay]) .art-loading {
   font-size: 13px !important;
   line-height: 1.4 !important;
   box-shadow: 0 4px 12px rgba(0, 0, 0, 0.3) !important;
+}
+
+/* --- 持续状态提示（与顶部居中 notice 同位置同视觉，有其他 notice 时让位） --- */
+.ice-fast-forward-notice,
+.ice-danmaku-loading-notice {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  z-index: 80;
+  display: flex;
+  justify-content: center;
+  padding: 12px 0 0;
+  pointer-events: none;
+}
+
+.ice-fast-forward-notice-inner,
+.ice-danmaku-loading-notice-inner {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  background: rgba(0, 0, 0, 0.9);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  border-radius: 6px;
+  padding: 6px 14px;
+  color: #e5e7eb;
+  font-size: 13px;
+  line-height: 1.4;
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.3);
+}
+
+.ice-danmaku-loading-notice-inner .ice-spinner {
+  width: 14px;
+  height: 14px;
+  margin-right: 2px;
+}
+
+.art-video-player.art-notice-show .ice-fast-forward-notice,
+.art-video-player.art-notice-show .ice-danmaku-loading-notice,
+.art-video-player:has(.ice-fast-forward-notice) .ice-danmaku-loading-notice {
+  display: none;
 }
 
 /* --- 播放器内操作提示（续播、连播倒计时） --- */
@@ -1829,12 +1890,87 @@ div:has(> [data-player-overlay]) .art-loading {
 }
 
 /* --- 全屏模式下取消圆角 --- */
-.art-video-player[data-fullscreen] {
+.art-video-player.art-fullscreen,
+.art-video-player.art-fullscreen-web {
   border-radius: 0 !important;
 }
 
-.art-video-player[data-fullscreen-web] {
-  border-radius: 0 !important;
+/* --- 手机竖屏沉浸播放：隐藏内置控制栏与锁屏/暂停按钮，保留弹幕、文字提示与操作提示 --- */
+/* 控制栏保留布局宽度：弹幕热力图按进度条宽度绘制，宽度为 0 时路径会算出 NaN */
+[data-player-video][data-immersive='true'] .art-video-player .art-bottom {
+  visibility: hidden !important;
+  pointer-events: none !important;
+}
+
+[data-player-video][data-immersive='true'] .art-video-player .art-mask,
+[data-player-video][data-immersive='true'] .art-video-player .art-state,
+[data-player-video][data-immersive='true'] .art-video-player .art-layer-lock,
+[data-player-video][data-immersive='true']
+  .art-video-player
+  > .artplayer-plugin-danmuku {
+  display: none !important;
+}
+
+[data-player-video][data-immersive='true']
+  .art-video-player:has(> .artplayer-plugin-danmuku) {
+  margin-bottom: 0 !important;
+}
+
+[data-player-video][data-immersive='true'] .art-video-player .art-notice,
+[data-player-video][data-immersive='true']
+  .art-video-player
+  .ice-fast-forward-notice,
+[data-player-video][data-immersive='true']
+  .art-video-player
+  .ice-danmaku-loading-notice {
+  padding-top: calc(env(safe-area-inset-top) + 3.5rem) !important;
+}
+
+/* 底部叠放的标题高度随行数变化，提示移到顶栏、夹在左右两个按钮之间 */
+[data-player-video][data-immersive='true']
+  .art-video-player
+  .ice-player-prompt {
+  top: max(0.75rem, env(safe-area-inset-top));
+  bottom: auto !important;
+  max-width: calc(100% - 120px);
+}
+
+[data-player-video][data-immersive='true']
+  .art-video-player
+  .ice-player-prompt-start {
+  left: 60px;
+}
+
+[data-player-video][data-immersive='true']
+  .art-video-player
+  .ice-player-prompt-end {
+  right: 60px;
+}
+
+/* 播放器自成层叠上下文，设置面板压不过沉浸层与加载、错误等状态遮罩；面板打开时一并隐藏，面板改为带遮罩的底部抽屉，点遮罩由 ArtPlayer 失焦关闭 */
+[data-player-video][data-immersive='true']:has(.art-setting-show)
+  :is([data-vertical-immersive-overlay], [data-player-overlay]) {
+  visibility: hidden;
+}
+
+[data-player-video][data-immersive='true']
+  .art-video-player.art-setting-show::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  z-index: 89;
+  background: rgba(0, 0, 0, 0.5);
+}
+
+[data-player-video][data-immersive='true'] .art-video-player .art-settings {
+  left: 0 !important;
+  right: 0 !important;
+  bottom: 0 !important;
+  width: auto !important;
+  max-height: 75dvh !important;
+  border-width: 1px 0 0 !important;
+  border-radius: 16px 16px 0 0 !important;
+  padding: 8px 8px calc(10px + env(safe-area-inset-bottom)) !important;
 }
 
 /* 搜索结果卡片渐显动画 */

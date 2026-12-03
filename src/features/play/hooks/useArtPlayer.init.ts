@@ -20,6 +20,7 @@ import {
   isDanmakuFeatureEnabled,
   reloadDanmaku,
 } from '@/features/play/lib/danmaku/attach';
+import { usesSiteDanmakuOnly } from '@/features/play/lib/danmaku/external-policy';
 import {
   beginDanmakuLoadNotice,
   waitForDanmakuPlayerSwitch,
@@ -28,12 +29,17 @@ import { bindDanmakuSliderDrag } from '@/features/play/lib/danmaku/slider-drag';
 import { isNearPlaybackCompletion } from '@/features/play/lib/episodeProgress';
 import { resolveActivePlayTime } from '@/features/play/lib/episodeResumePolicy';
 import { prewarmLazyEpisodeUrl } from '@/features/play/lib/lazyEpisode';
-import { scheduleNextEpisodePreload } from '@/features/play/lib/nextEpisodePreload';
+import {
+  getForwardBufferSeconds,
+  scheduleNextEpisodePreload,
+} from '@/features/play/lib/nextEpisodePreload';
+import { createPlaybackSmoothnessReporter } from '@/features/play/lib/playbackSmoothnessReporter';
 import { getNextPlaybackEpisode } from '@/features/play/lib/playbackStartPolicy';
 import { clearPlaybackStartState } from '@/features/play/lib/playbackStartState';
 import {
   type PlayerLoadingSessionState,
   hasReachedResumeTarget,
+  hasStartupForwardBuffer,
   markPlayerLoadingSessionStarted,
   registerStartupStateDescriber,
   resetPlayerLoadingSessionState,
@@ -56,17 +62,22 @@ import {
   resolveResumeTimeTarget,
   shouldForcePlaybackStartFromHead,
 } from '@/features/play/lib/resumePlayback';
+import { getFreshProbeInfo } from '@/features/play/lib/sourceProbeStore';
 import {
   createVodM3u8Loader,
   getVodRuntimeSourceUrl,
   isVodRuntimeWaitingForResource,
   pauseIfVodRuntimeReleased,
   registerVodNativeRuntime,
+  VOD_BUFFER_UPDATED_EVENT,
+  VOD_ROUTE_CHANGING_EVENT,
+  VOD_ROUTE_STARTED_EVENT,
 } from '@/features/play/lib/vodHlsRuntime';
 import {
   createVodPlaybackIntent,
   getVodSourceAttempt,
 } from '@/features/play/lib/vodPlaybackIntent';
+import { mapDimensionsToQuality } from '@/features/play/lib/vodProbeMetrics';
 import {
   buildVodProxyUrl,
   buildVodSegmentProxyUrl,
@@ -104,7 +115,7 @@ import {
 import { reportSourceRouteStat } from '@/lib/source-route-stats.client';
 
 // 暂停、切后台、关页、换集都会立即保存，定时保存只兜底异常退出
-const PERIODIC_PROGRESS_SAVE_INTERVAL_MS = 20_000;
+const PERIODIC_PROGRESS_SAVE_INTERVAL_MS = 60_000;
 const DOUBLE_TAP_SEEK_SECONDS = 10;
 const RESUME_PROMPT_MIN_SECONDS = 10;
 const RESUME_PROMPT_DURATION_MS = 6_000;
@@ -206,6 +217,7 @@ export async function initializeArtPlayer(
       episodeIndex: currentEpisodeIndex,
       searchTitle: detailRef.current?.title || detail?.title || videoTitle,
       searchYear: detailRef.current?.year || detail?.year || '',
+      externalDanmakuEnabled: !usesSiteDanmakuOnly(detailRef.current || detail),
     };
     const preUseProxy = playbackRoute.useServerProxy;
     const buildProxyUrl = (rawUrl: string) =>
@@ -332,8 +344,9 @@ export async function initializeArtPlayer(
         lastPlaybackRateRef.current,
       );
       const reusedPlayer = artPlayerRef.current;
-      // 停靠起播时创建的播放器关闭了自动播放，复用时按本次起播状态恢复
-      if (reusedPlayer.video) reusedPlayer.video.autoplay = !isStartHeld();
+      // 每集重新经过起播门禁；先暂停旧集，避免 switchUrl 在 canplay 按旧播放态自行 play。
+      if (reusedPlayer.video) reusedPlayer.video.autoplay = false;
+      reusedPlayer.pause();
       registerStartupDiagnostics(reusedPlayer, () => ({
         initPath: 'reused',
         carriedResumeTarget,
@@ -428,10 +441,13 @@ export async function initializeArtPlayer(
         screenshot: mediaKind === 'hls',
         moreVideoAttr: {
           crossOrigin: mediaKind === 'hls' ? 'anonymous' : null,
+          // 关闭 autoplay 后原生媒体仍需继续预载，才能达到起播缓冲门禁。
+          preload: 'auto',
         },
         fastForward: false,
       }),
-      ...(isStartHeld() ? { autoplay: false } : {}),
+      // 首次播放只由前向缓冲达标后的 requestInitialPlayback 发起。
+      autoplay: false,
       type: mediaKind === 'native' && isVodMp4Url(videoUrl) ? 'mp4' : '',
       customType: {
         m3u8: m3u8Loader,
@@ -554,6 +570,55 @@ export async function initializeArtPlayer(
       );
     }
 
+    const smoothnessReporter = createPlaybackSmoothnessReporter(() => {
+      const video = player.video as HTMLVideoElement | undefined;
+      if (artPlayerRef.current !== player || !video) return null;
+      const runtimeUrl = getVodRuntimeSourceUrl(video);
+      const detail = detailRef.current;
+      if (!runtimeUrl || !detail?.source) return null;
+      const routeMode = getManagedVideo(video).__icetvUsingServerProxy
+        ? 'server'
+        : 'browser';
+      return {
+        sessionKey: JSON.stringify([
+          detail.source,
+          detail.id,
+          currentEpisodeIndexRef.current,
+        ]),
+        key: JSON.stringify([
+          detail.source,
+          detail.id,
+          currentEpisodeIndexRef.current,
+          runtimeUrl,
+          routeMode,
+        ]),
+        source: detail.source,
+        routeMode,
+        mediaType: mediaKind === 'hls' ? 'hls' : 'mp4',
+        snapshot: {
+          currentTime: video.currentTime,
+          forwardBuffer: getForwardBufferSeconds(video),
+          paused: video.paused,
+          visible: document.visibilityState === 'visible',
+          online: navigator.onLine,
+          seeking: video.seeking,
+          resourceWaiting: isVodRuntimeWaitingForResource(video),
+        },
+      };
+    });
+    const smoothnessVideo = player.video as HTMLVideoElement;
+    smoothnessVideo.addEventListener(
+      VOD_ROUTE_CHANGING_EVENT,
+      smoothnessReporter.endSegment,
+    );
+    player.on('destroy', () => {
+      smoothnessVideo.removeEventListener(
+        VOD_ROUTE_CHANGING_EVENT,
+        smoothnessReporter.endSegment,
+      );
+      smoothnessReporter.dispose();
+    });
+
     const switchNativeToServerProxy = (reason: string) => {
       if (
         mediaKind !== 'native' ||
@@ -593,6 +658,7 @@ export async function initializeArtPlayer(
         resumeModeRef.current = 'forced';
       }
       loadingSessionRef.current.pendingInitialResumeTarget = resumeTarget;
+      smoothnessReporter.endSegment();
       nativeUseServerProxy = nextServer;
       nativeAttempt.routeSwitched = true;
       nativeAttempt.triedRoutes.add(nextServer ? 'server' : 'browser');
@@ -603,6 +669,7 @@ export async function initializeArtPlayer(
       }
 
       try {
+        if (!sessionStarted) player.pause();
         waitForDanmakuPlayerSwitch(player, player.switchUrl(fallbackUrl));
         player.once('video:loadedmetadata', () => {
           if (isStalePlayerSession()) return;
@@ -615,7 +682,7 @@ export async function initializeArtPlayer(
           ensureVideoSource(activeVideo, fallbackUrl);
           if (userPaused) {
             activeVideo.pause();
-          } else {
+          } else if (sessionStarted) {
             void activeVideo.play().catch(() => {});
           }
         }
@@ -987,6 +1054,10 @@ export async function initializeArtPlayer(
     };
 
     const reportPlayerRouteStarted = () => {
+      if (mediaKind === 'hls') {
+        player.video?.dispatchEvent(new Event(VOD_ROUTE_STARTED_EVENT));
+        return;
+      }
       if (
         mediaKind !== 'native' ||
         nativeRouteStatReported[nativeUseServerProxy ? 'server' : 'browser']
@@ -1039,6 +1110,13 @@ export async function initializeArtPlayer(
       if (isStalePlayerSession() || holdFinishedEpisode()) {
         return;
       }
+      if (!isInitialPlaybackPositionReady()) return;
+      if (
+        !loadingSessionRef.current.playbackStartNotified &&
+        !hasStartupForwardBuffer(player.video)
+      )
+        return;
+      loadingSessionRef.current.pendingInitialResumeTarget = null;
 
       const firstStart = markPlayerLoadingSessionStarted(
         loadingSessionRef.current,
@@ -1049,6 +1127,7 @@ export async function initializeArtPlayer(
       setRealtimeLoadSpeed('');
       reportPlayerRouteStarted();
       if (!firstStart) return;
+      player.video.autoplay = !isStartHeld();
 
       // 进入页面后的首次起播与切集续播时提示；去广告重建、换源各自有提示或无需提示。
       // 复用播放器换集时续播点在 loadedmetadata 落地，不经过 initialResumeApplied，按起播位置判断
@@ -1079,8 +1158,8 @@ export async function initializeArtPlayer(
       if (
         !video ||
         initialPlaybackRequestInFlight ||
-        isParked() ||
-        params.startStateRef?.current.pendingDuration
+        isStartHeld() ||
+        !hasStartupForwardBuffer(video)
       ) {
         return;
       }
@@ -1090,6 +1169,7 @@ export async function initializeArtPlayer(
       void video
         .play()
         .then(() => {
+          initialPlaybackRequestInFlight = false;
           finishInitialLoading();
         })
         .catch((error) => {
@@ -1097,7 +1177,8 @@ export async function initializeArtPlayer(
           if (
             error instanceof DOMException &&
             error.name === 'NotAllowedError' &&
-            shouldDismissLoadingFromReadyFrame(video)
+            shouldDismissLoadingFromReadyFrame(video) &&
+            hasStartupForwardBuffer(video)
           ) {
             finishInitialLoading();
             getManagedVideo(video).hls?.stopLoad?.();
@@ -1122,21 +1203,13 @@ export async function initializeArtPlayer(
       return holdFinishedEpisode() || changed;
     };
 
-    const completePendingResumeIfReady = () => {
-      if (resolvePendingStart()) return false;
-      if (
-        !hasReachedResumeTarget(
+    const isInitialPlaybackPositionReady = () =>
+      shouldDismissLoadingFromReadyFrame(player.video) &&
+      (loadingSessionRef.current.pendingInitialResumeTarget === null ||
+        hasReachedResumeTarget(
           player.currentTime || 0,
           loadingSessionRef.current.pendingInitialResumeTarget,
-        )
-      ) {
-        return false;
-      }
-
-      loadingSessionRef.current.pendingInitialResumeTarget = null;
-      finishInitialLoading();
-      return true;
-    };
+        ));
 
     const retryPendingResumePosition = () => {
       if (resolvePendingStart()) return false;
@@ -1166,6 +1239,9 @@ export async function initializeArtPlayer(
         if (applyResumeTime(player, safeTarget)) {
           lastPendingResumeSeekAt = now;
           stableCurrentTimeRef.current = safeTarget;
+          if (resumeModeRef.current === 'history') {
+            allowAutoResumeRef.current = false;
+          }
           return true;
         }
       } catch (error) {
@@ -1173,10 +1249,6 @@ export async function initializeArtPlayer(
       }
 
       return false;
-    };
-
-    const finishLoadingFromPlaybackStarted = () => {
-      finishInitialLoading();
     };
 
     const ensureInitialPlaybackPosition = () => {
@@ -1210,9 +1282,9 @@ export async function initializeArtPlayer(
           ) {
             appliedResumeTarget = safeResumeTarget;
             lastPendingResumeSeekAt = performance.now();
-          }
-          if (resumeModeRef.current === 'history') {
-            allowAutoResumeRef.current = false;
+            if (resumeModeRef.current === 'history') {
+              allowAutoResumeRef.current = false;
+            }
           }
         } catch (error) {
           console.warn('恢复播放进度失败:', error);
@@ -1245,9 +1317,8 @@ export async function initializeArtPlayer(
       const activeVideo = player.video as HTMLVideoElement | null;
       if (
         loadingSessionRef.current.playbackStartNotified &&
-        loadingSessionRef.current.pendingInitialResumeTarget === null &&
         activeVideo?.paused &&
-        shouldDismissLoadingFromReadyFrame(activeVideo)
+        isInitialPlaybackPositionReady()
       ) {
         finishInitialLoading(true);
       }
@@ -1260,28 +1331,20 @@ export async function initializeArtPlayer(
 
       ensureInitialPlaybackPosition();
 
-      const activeVideo = player.video as HTMLVideoElement | null;
-      const isPlayingReady = shouldDismissLoadingFromCanPlay(activeVideo);
-      if (isPlayingReady) {
-        finishLoadingFromPlaybackStarted();
-      }
-
-      const hasReadyFrame = shouldDismissLoadingFromReadyFrame(activeVideo);
-      // 起播后播放与暂停由用户决定，就绪事件不再代为播放
-      const mayRequestPlayback =
-        hasReadyFrame && !loadingSessionRef.current.playbackStartNotified;
-      if (loadingSessionRef.current.pendingInitialResumeTarget !== null) {
-        if (!completePendingResumeIfReady()) {
-          retryPendingResumePosition();
-        }
-        if (!isPlayingReady && mayRequestPlayback) {
-          requestInitialPlayback(activeVideo);
-        }
-        finishRecoveryIfPausedReady();
+      if (!isInitialPlaybackPositionReady()) {
+        retryPendingResumePosition();
         return;
       }
 
-      if (mayRequestPlayback) {
+      const activeVideo = player.video as HTMLVideoElement | null;
+      if (shouldDismissLoadingFromCanPlay(activeVideo)) {
+        finishInitialLoading(true);
+      } else if (
+        shouldDismissLoadingFromReadyFrame(activeVideo) &&
+        !loadingSessionRef.current.playbackStartNotified &&
+        hasStartupForwardBuffer(activeVideo)
+      ) {
+        // 起播后播放与暂停由用户决定，就绪事件不再代为播放
         requestInitialPlayback(activeVideo);
       }
       finishRecoveryIfPausedReady();
@@ -1318,12 +1381,13 @@ export async function initializeArtPlayer(
     });
 
     player.on('video:playing', () => {
-      if (resolvePendingStart()) return;
+      if (isStalePlayerSession() || resolvePendingStart()) return;
       ensureInitialPlaybackPosition();
+      if (!isInitialPlaybackPositionReady()) retryPendingResumePosition();
       finishInitialLoading(true);
-      if (!isStalePlayerSession()) handlePlaybackStatsEvent?.('playing');
-      if (loadingSessionRef.current.pendingInitialResumeTarget !== null) {
-        retryPendingResumePosition();
+      if (!isStalePlayerSession()) {
+        smoothnessReporter.handle('playing');
+        handlePlaybackStatsEvent?.('playing');
       }
     });
 
@@ -1336,6 +1400,7 @@ export async function initializeArtPlayer(
     });
 
     player.on('video:ended', () => {
+      smoothnessReporter.finish();
       if (isStalePlayerSession()) return;
       if (resolvePendingStart()) return;
       void releaseWakeLock();
@@ -1402,6 +1467,18 @@ export async function initializeArtPlayer(
 
     player.on('video:loadeddata', finishInitialLoadingIfMediaReady);
     player.on('video:progress', finishInitialLoadingIfMediaReady);
+    // MSE 追加缓冲不保证派发原生 progress；复用播放器换集时此监听继续服务新运行时。
+    const loadingVideo = player.video as HTMLVideoElement;
+    loadingVideo.addEventListener(
+      VOD_BUFFER_UPDATED_EVENT,
+      finishInitialLoadingIfMediaReady,
+    );
+    player.on('destroy', () => {
+      loadingVideo.removeEventListener(
+        VOD_BUFFER_UPDATED_EVENT,
+        finishInitialLoadingIfMediaReady,
+      );
+    });
 
     let introSettledUrl: string | null = null;
     let outroSettledUrl: string | null = null;
@@ -1410,15 +1487,12 @@ export async function initializeArtPlayer(
         completionPrompt.hide();
         return;
       }
+      smoothnessReporter.handle('timeupdate');
       handlePlaybackStatsEvent?.('timeupdate');
       updateStableCurrentTime(player.currentTime || 0);
 
-      if (loadingSessionRef.current.pendingInitialResumeTarget !== null) {
-        completePendingResumeIfReady();
-      }
-
       if (shouldDismissLoadingFromCanPlay(player.video)) {
-        finishLoadingFromPlaybackStarted();
+        finishInitialLoading();
       }
 
       const duration = player.duration || 0;
@@ -1501,6 +1575,43 @@ export async function initializeArtPlayer(
     let nativeMetadataLoaded = false;
     player.on('video:loadedmetadata', () => {
       nativeMetadataLoaded = true;
+      if (mediaKind !== 'native' || isStalePlayerSession()) return;
+      const activeVideo = player.video as HTMLVideoElement | undefined;
+      if (
+        !activeVideo ||
+        (activeVideo.videoWidth <= 0 && activeVideo.videoHeight <= 0)
+      ) {
+        return;
+      }
+      const quality = mapDimensionsToQuality(
+        activeVideo.videoWidth,
+        activeVideo.videoHeight,
+      );
+      if (quality === '未知') return;
+      const key =
+        playbackInfoContext.source && playbackInfoContext.id
+          ? `${playbackInfoContext.source}-${playbackInfoContext.id}`
+          : '';
+      const existing = key ? getFreshProbeInfo(key) : undefined;
+      const existingValid =
+        existing && !existing.hasError ? existing : undefined;
+      const loadSpeed =
+        existingValid?.loadSpeed && existingValid.loadSpeed !== '测量中...'
+          ? existingValid.loadSpeed
+          : '未知';
+      // 原生 <video> 无法精确读取首字节延迟，沿用已有有效测速延迟，无则记 0
+      const pingTime =
+        existingValid && existingValid.pingTime > 0
+          ? existingValid.pingTime
+          : 0;
+      onCurrentSourceVideoInfo?.(
+        {
+          quality,
+          loadSpeed,
+          pingTime,
+        },
+        playbackInfoContext,
+      );
     });
     const failNativePlayback = (reason: string) => {
       if (onPlaybackRecoveryExhausted?.(reason)) return;
@@ -1555,6 +1666,7 @@ export async function initializeArtPlayer(
     if (mediaKind === 'native')
       window.addEventListener('online', onNativeOnline);
     const onRuntimeReleased = () => {
+      smoothnessReporter.finish();
       hideEndPrompts();
       resumePrompt.hide();
       autoAdvanceArmedRef.current = false;
@@ -1569,8 +1681,9 @@ export async function initializeArtPlayer(
     player.on('video:error', handlePlayerError);
 
     player.on('video:timeupdate', () => {
+      if (isStalePlayerSession()) return;
       const now = Date.now();
-      if (now - lastSaveTimeRef.current > PERIODIC_PROGRESS_SAVE_INTERVAL_MS) {
+      if (now - lastSaveTimeRef.current >= PERIODIC_PROGRESS_SAVE_INTERVAL_MS) {
         saveCurrentPlayProgress();
       }
     });
@@ -1578,7 +1691,10 @@ export async function initializeArtPlayer(
     // 媒体键、画中画等直接暂停元素时不一定经过 Artplayer 的 pause 事件
     for (const event of ['pause', 'waiting', 'stalled'] as const) {
       player.on(`video:${event}`, () => {
-        if (!isStalePlayerSession()) handlePlaybackStatsEvent?.(event);
+        if (isStalePlayerSession()) return;
+        smoothnessReporter.handle(event);
+        if (event === 'pause') saveCurrentPlayProgress();
+        handlePlaybackStatsEvent?.(event);
       });
     }
 
@@ -1614,18 +1730,33 @@ export async function initializeArtPlayer(
       } else {
         updateStableCurrentTime(player.currentTime || 0);
       }
+      if (
+        completed &&
+        !programmatic &&
+        loadingSessionRef.current.playbackStartNotified &&
+        loadingSessionRef.current.pendingInitialResumeTarget === null &&
+        !clearTargetEpisodeProgressRef.current
+      ) {
+        saveCurrentPlayProgress();
+      }
     };
     player.on('video:seeking', () => {
       completionPrompt.hide();
-      if (!isStalePlayerSession()) handlePlaybackStatsEvent?.('seeking');
+      if (!isStalePlayerSession()) {
+        smoothnessReporter.handle('seeking');
+        handlePlaybackStatsEvent?.('seeking');
+      }
       updateSeekProgress(false);
     });
 
     player.on('video:seeked', () => {
-      if (!isStalePlayerSession()) handlePlaybackStatsEvent?.('seeked');
+      if (!isStalePlayerSession()) {
+        smoothnessReporter.handle('seeked');
+        handlePlaybackStatsEvent?.('seeked');
+      }
       updateSeekProgress(true);
       if (loadingSessionRef.current.pendingInitialResumeTarget !== null) {
-        completePendingResumeIfReady();
+        finishInitialLoadingIfMediaReady();
       }
     });
 

@@ -27,6 +27,56 @@ const context: SourceSelectionContext = {
 const stats = new Map<string, SourcePlaybackStat>();
 
 describe('client route preference', () => {
+  it('本机卡顿在可靠性之后、全局等级之前比较，缺远端上下文仍有效', () => {
+    const local: SourcePlaybackStat = {
+      startupMs: null,
+      successes: 0,
+      failures: 0,
+      manualSelections: 0,
+      lastUsedAt: now,
+      stutteringSessions: [now - 1_000, now],
+    };
+    const history = new Map([['browser', local]]);
+    expect(
+      compareSourceRoutePreference(
+        source('browser'),
+        source('poor'),
+        context,
+        history,
+        now,
+      ),
+    ).toBeGreaterThan(0);
+    expect(
+      compareSourceRoutePreference(
+        source('browser'),
+        source('poor'),
+        { proxyModes: {}, healthTiers: {} },
+        history,
+        now,
+      ),
+    ).toBeGreaterThan(0);
+    history.set('browser', { ...local, successes: 3 });
+    expect(
+      compareSourceRoutePreference(
+        source('browser'),
+        source('poor'),
+        context,
+        history,
+        now,
+      ),
+    ).toBeLessThan(0);
+    history.set('poor', { ...local, successes: 3, stutteringSessions: [] });
+    expect(
+      compareSourceRoutePreference(
+        source('browser'),
+        source('poor'),
+        context,
+        history,
+        now,
+      ),
+    ).toBeGreaterThan(0);
+  });
+
   it('demotes the failed pair ahead of reliability while preserving the other ordering', () => {
     const failed = source('auto');
     const anotherWork = { ...failed, id: 'another-work' };
@@ -73,14 +123,14 @@ describe('client route preference', () => {
     expect(input[0].source).toBe('relay');
   });
 
-  it('keeps original order when modes or health tiers are unavailable', () => {
+  it('uses remaining evidence when modes or health tiers are unavailable', () => {
     const input = ['poor', 'relay', 'browser'].map(source);
     expect(
       preferDirectRouteSources(input, { ...context, proxyModes: {} }, stats),
-    ).toEqual(input);
+    ).toEqual(['relay', 'browser', 'poor'].map(source));
     expect(
       preferDirectRouteSources(input, { ...context, healthTiers: {} }, stats),
-    ).toEqual(input);
+    ).toEqual(['poor', 'browser', 'relay'].map(source));
   });
 
   it('keeps local reliability tiers ahead of route preference', () => {
@@ -284,5 +334,16 @@ it('uses personal duration only as the final neutral, same-health and same-route
       { ...personal, healthTiers: {} },
       stats,
     ),
-  ).toBe(0);
+  ).toBe(80);
+});
+
+it('uses personal watch time when both health and route context are empty', () => {
+  const input = ['a', 'b'].map((source) => ({ source, id: '1' }));
+  expect(
+    preferDirectRouteSources(
+      input,
+      { proxyModes: {}, healthTiers: {}, watchSeconds: { b: 600 } },
+      new Map(),
+    ),
+  ).toEqual([input[1], input[0]]);
 });

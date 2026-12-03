@@ -1,7 +1,14 @@
-import { act, fireEvent, render, screen } from '@testing-library/react';
+import {
+  act,
+  fireEvent,
+  render as renderView,
+  screen,
+} from '@testing-library/react';
 import type Artplayer from 'artplayer';
 import type { ComponentProps, ReactNode } from 'react';
+import { Activity } from 'react';
 
+import { DocumentTitleProvider } from '@/components/DocumentTitle';
 import type { PlayMainContent } from '@/features/play/components/PlayMainContent';
 import type { useArtPlayer } from '@/features/play/hooks/useArtPlayer';
 import type {
@@ -19,7 +26,12 @@ import { createVodPlaybackIntent } from '@/features/play/lib/vodPlaybackIntent';
 import { PlayPageClient } from '@/features/play/PlayPageClient';
 import { deduplicatePlayRecords } from '@/lib/db.client';
 import { buildLazyEpisodeUrl } from '@/lib/lazy-episodes';
+import { PLAYER_EXIT_EVENT } from '@/lib/navigation-return';
 import type { SearchResult } from '@/lib/types';
+
+function render(ui: ReactNode) {
+  return renderView(ui, { wrapper: DocumentTitleProvider });
+}
 
 type PlayInitParams = Parameters<typeof usePlayInit>[0];
 type ArtPlayerParams = Parameters<typeof useArtPlayer>[0];
@@ -193,7 +205,9 @@ jest.mock('@/lib/video-reviews.client', () => ({
 
 jest.mock('@/features/play/lib/danmaku/attach', () => ({
   applyDanmakuHeatmapVisibility: jest.fn(),
+  emitUserDanmaku: jest.fn(),
   ensureDanmakuLoaded: jest.fn(),
+  getDanmakuPluginApi: jest.fn(),
   preloadDanmakuPluginIfEnabled: jest.fn(),
   reloadDanmaku: jest.fn(),
 }));
@@ -328,6 +342,43 @@ describe('PlayPageClient', () => {
     expect(lastArg(mockPlayMainContent).currentEpisodeIndex).toBe(2);
   });
 
+  it('门禁或加载回退没有播放组件时保留唯一站点标题', () => {
+    const { rerender } = render(<p>需要登录</p>);
+    expect(document.title).toBe('IceTV');
+    expect(document.querySelectorAll('title')).toHaveLength(1);
+    rerender(<PlayPageClient />);
+    expect(document.title).toContain('测试剧');
+    expect(document.querySelectorAll('title')).toHaveLength(1);
+    rerender(<p>正在加载</p>);
+    expect(document.title).toBe('IceTV');
+    expect(document.querySelectorAll('title')).toHaveLength(1);
+  });
+
+  it('路由隐藏后重新显示恢复 React 标题，离开后移除播放标题', () => {
+    const page = (mode: 'visible' | 'hidden') => (
+      <Activity mode={mode}>
+        <PlayPageClient />
+      </Activity>
+    );
+    const { rerender, unmount } = render(page('visible'));
+    act(() => {
+      latestPlayInit().setDetail(LAZY_DETAIL);
+      latestPlayInit().setCurrentEpisodeIndex(2);
+      latestPlayInit().setLoading(false);
+    });
+    const title = document.title;
+    expect(title).toContain('第3集');
+    expect(document.querySelectorAll('title')).toHaveLength(1);
+    rerender(page('hidden'));
+    expect(document.title).toBe('IceTV');
+    expect(document.querySelectorAll('title')).toHaveLength(1);
+    rerender(page('visible'));
+    expect(document.title).toBe(title);
+    expect(document.querySelectorAll('title')).toHaveLength(1);
+    unmount();
+    expect(document.querySelectorAll('title')).toHaveLength(0);
+  });
+
   it('首播和换集暂缓测速，当前源起播、失败或错误后放行', async () => {
     renderLoadedPage();
     expect(holdBackgroundSourceProbes).toHaveBeenCalledTimes(1);
@@ -347,10 +398,22 @@ describe('PlayPageClient', () => {
     expect(releaseBackgroundSourceProbes).toHaveBeenCalledTimes(3);
   });
 
+  it('离开事件在卸载前重置播放意图，取消候选等待，卸载后移除监听', () => {
+    const { unmount } = renderLoadedPage();
+    act(() => window.dispatchEvent(new Event(PLAYER_EXIT_EVENT)));
+    expect(mockSourceSwitch.resetAutoSourceSwitch).toHaveBeenCalledTimes(1);
+    unmount();
+    act(() => window.dispatchEvent(new Event(PLAYER_EXIT_EVENT)));
+    expect(mockSourceSwitch.resetAutoSourceSwitch).toHaveBeenCalledTimes(1);
+  });
+
   it('历史恢复换集回调同步重置意图，换源提交索引不触发通用重置', () => {
     renderLoadedPage();
     const restore = lastArg(mockUsePlayProgress);
+    act(() => lastArg(mockUseArtPlayer).setIsVideoLoading(false));
+    expect(lastArg(mockPlayMainContent).isVideoLoading).toBe(false);
     act(() => restore.onRestoreEpisodeChange?.());
+    expect(lastArg(mockPlayMainContent).isVideoLoading).toBe(true);
     expect(mockSourceSwitch.resetAutoSourceSwitch).toHaveBeenCalledTimes(1);
     act(() => latestSourceSwitch().setCurrentEpisodeIndex(1));
     expect(mockSourceSwitch.resetAutoSourceSwitch).toHaveBeenCalledTimes(1);

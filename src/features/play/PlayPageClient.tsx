@@ -36,10 +36,14 @@ import { useSourcePlaybackStatsRecorder } from '@/features/play/hooks/useSourceP
 import { useSourceSwitch } from '@/features/play/hooks/useSourceSwitch';
 import {
   applyDanmakuHeatmapVisibility,
+  emitUserDanmaku,
   ensureDanmakuLoaded,
+  getDanmakuPluginApi,
   preloadDanmakuPluginIfEnabled,
   reloadDanmaku,
 } from '@/features/play/lib/danmaku/attach';
+import { ExternalDanmakuContext } from '@/features/play/lib/danmaku/external-context';
+import { usesSiteDanmakuOnly } from '@/features/play/lib/danmaku/external-policy';
 import { getEpisodeProgressView } from '@/features/play/lib/episodeProgress';
 import { fragmentMemoryCache } from '@/features/play/lib/fragmentMemoryCache';
 import {
@@ -172,6 +176,7 @@ function AuthenticatedPlayPageClient({
     pendingSourceSwitchCleanupRef,
     sourceSwitchEpisodeAnchorRef,
     playbackRequestModeRef,
+    playbackIntentRef: pagePlaybackIntentRef,
     optimizationEnabled,
     precomputedVideoInfo,
     setPrecomputedVideoInfo,
@@ -210,13 +215,38 @@ function AuthenticatedPlayPageClient({
   }, [error]);
 
   const {
+    enabled: danmakuEnabled,
     enabledRef: danmakuEnabledRef,
     onEnabledChange: onDanmakuEnabledChange,
   } = useDanmakuPreference(initialDanmakuEnabled);
   useDanmakuWarmup({
     enabledRef: danmakuEnabledRef,
     title: videoTitle || searchTitle,
+    externalDanmakuEnabled: !!detail && !usesSiteDanmakuOnly(detail),
   });
+
+  const handleToggleDanmaku = useCallback(() => {
+    const player = artPlayerRef.current;
+    const nextEnabled = !danmakuEnabledRef.current;
+    const api = getDanmakuPluginApi(player);
+    if (api) {
+      if (nextEnabled) {
+        api.show();
+      } else {
+        api.hide();
+      }
+      if (player?.template?.$player) {
+        player.template.$player.dataset.danmukuVisible = String(nextEnabled);
+      }
+      return;
+    }
+    onDanmakuEnabledChange(nextEnabled);
+  }, [artPlayerRef, danmakuEnabledRef, onDanmakuEnabledChange]);
+
+  const handleSendDanmaku = useCallback(
+    (text: string) => emitUserDanmaku(artPlayerRef.current, text),
+    [artPlayerRef],
+  );
 
   const totalEpisodes = detail?.episodes?.length || 0;
   const [isSingleAggregateStartup] = useState(
@@ -287,6 +317,7 @@ function AuthenticatedPlayPageClient({
 
   usePlayInit({
     onSourceUnavailable: handleSourceUnavailable,
+    playbackIntentRef: pagePlaybackIntentRef,
     currentSource,
     currentId,
     currentSourceRef,
@@ -323,8 +354,9 @@ function AuthenticatedPlayPageClient({
 
   const resetAutoSourceSwitchRef = useRef<(() => void) | null>(null);
   const handleRestoreEpisodeChange = useCallback(() => {
+    setIsVideoLoading(true);
     resetAutoSourceSwitchRef.current?.();
-  }, []);
+  }, [setIsVideoLoading]);
 
   const {
     episodeEntries,
@@ -517,13 +549,6 @@ function AuthenticatedPlayPageClient({
   const cancelEpisodeResolve = useCallback(() => {
     episodeResolveControllerRef.current?.abort();
   }, []);
-  useEffect(() => {
-    window.addEventListener(PLAYER_EXIT_EVENT, cancelEpisodeResolve);
-    return () => {
-      window.removeEventListener(PLAYER_EXIT_EVENT, cancelEpisodeResolve);
-      cancelEpisodeResolve();
-    };
-  }, [cancelEpisodeResolve]);
 
   const {
     handleSourceChange,
@@ -539,6 +564,7 @@ function AuthenticatedPlayPageClient({
   } = useSourceSwitch({
     cancelEpisodeResolve,
     availableSources,
+    sourceSearchLoading,
     precomputedVideoInfo,
     currentEpisodeIndex,
     artPlayerRef,
@@ -553,6 +579,7 @@ function AuthenticatedPlayPageClient({
     clearTargetEpisodeProgressRef,
     sourceSwitchEpisodeAnchorRef,
     playbackRequestModeRef,
+    playbackIntentRef: pagePlaybackIntentRef,
     pendingSourceSwitchCleanupRef,
     sourceChangeRequestIdRef,
     videoUrlRef,
@@ -629,6 +656,12 @@ function AuthenticatedPlayPageClient({
     resetSourceSwitchIntent();
   }, [cancelPlaybackStart, resetSourceSwitchIntent]);
   resetAutoSourceSwitchRef.current = resetAutoSourceSwitch;
+  useEffect(() => {
+    window.addEventListener(PLAYER_EXIT_EVENT, resetAutoSourceSwitch);
+    return () => {
+      window.removeEventListener(PLAYER_EXIT_EVENT, resetAutoSourceSwitch);
+    };
+  }, [resetAutoSourceSwitch]);
 
   // 选集中实际更新了集索引才开启新意图；同集和边界导航保留仍在运行的播放器。
   const handleEpisodeChangeRequest = useCallback(
@@ -892,6 +925,7 @@ function AuthenticatedPlayPageClient({
       episodeIndex: currentEpisodeIndexRef.current,
       searchTitle: detailRef.current?.title || videoTitleRef.current || '',
       searchYear: videoYearRef.current || detailRef.current?.year || '',
+      externalDanmakuEnabled: !usesSiteDanmakuOnly(detailRef.current),
     };
   }, [
     currentSourceRef,
@@ -1097,17 +1131,22 @@ function AuthenticatedPlayPageClient({
   ]);
 
   const renderMainContent = (playbackError: string | null) => (
-    <>
+    <ExternalDanmakuContext.Provider value={!usesSiteDanmakuOnly(detail)}>
       <PlayMainContent
         videoTitle={videoTitle}
         totalEpisodes={totalEpisodes}
         detail={detail}
+        portraitHint={state.portraitHint}
         detailLoading={loading && !detail}
         currentEpisodeIndex={loading ? -1 : currentEpisodeIndex}
         episodeProgress={episodeProgress}
         isEpisodeSelectorCollapsed={isEpisodeSelectorCollapsed}
         setIsEpisodeSelectorCollapsed={setIsEpisodeSelectorCollapsed}
         artRef={artRef}
+        artPlayerRef={artPlayerRef}
+        danmakuEnabled={Boolean(danmakuEnabled)}
+        onToggleDanmaku={handleToggleDanmaku}
+        onSendDanmaku={handleSendDanmaku}
         isVideoLoading={isVideoLoading}
         videoLoadingStage={videoLoadingStage}
         videoLoadingAttempt={videoLoadingAttempt}
@@ -1150,7 +1189,7 @@ function AuthenticatedPlayPageClient({
         onBeforeOpen={prepareCompletionCard}
         onClose={closeCompletion}
       />
-    </>
+    </ExternalDanmakuContext.Provider>
   );
 
   if (loading) {
@@ -1168,7 +1207,7 @@ function AuthenticatedPlayPageClient({
   }
 
   if (error) {
-    if (detail) {
+    if (detail?.episodes?.length) {
       return renderMainContent(error);
     }
     return (

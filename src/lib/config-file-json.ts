@@ -1,3 +1,7 @@
+import {
+  type SourceProxyMode,
+  DEFAULT_SOURCE_PROXY_MODE,
+} from '@/lib/source-proxy-mode';
 import type { AdminConfig } from '@/types/admin';
 
 type ConfigFileData = {
@@ -55,11 +59,21 @@ export function buildConfigFileFromAdminConfig(
   const apiSiteEntries = config.SourceConfig.filter(
     (source) => source.key.trim() && source.name.trim() && source.api.trim(),
   ).map((source) => {
-    const site: { name: string; api: string; detail?: string; nsfw?: boolean } =
-      {
-        name: source.name,
-        api: source.api,
-      };
+    const site: {
+      name: string;
+      api: string;
+      detail?: string;
+      nsfw?: boolean;
+      disabled: boolean;
+      proxy_mode: SourceProxyMode;
+      admin_only: boolean;
+    } = {
+      name: source.name,
+      api: source.api,
+      disabled: source.disabled ?? false,
+      proxy_mode: source.proxyMode ?? DEFAULT_SOURCE_PROXY_MODE,
+      admin_only: source.adminOnly ?? false,
+    };
     if (source.detail?.trim()) {
       site.detail = source.detail;
     }
@@ -74,9 +88,11 @@ export function buildConfigFileFromAdminConfig(
         url: string;
         ua?: string;
         epg?: string;
+        disabled: boolean;
       } = {
         name: live.name,
         url: live.url,
+        disabled: live.disabled ?? false,
       };
       if (live.ua?.trim()) {
         liveConfig.ua = live.ua;
@@ -91,12 +107,16 @@ export function buildConfigFileFromAdminConfig(
       (category) =>
         category.name?.trim() &&
         category.query.trim() &&
-        (category.type === 'movie' || category.type === 'tv'),
+        (category.type === 'movie' ||
+          category.type === 'tv' ||
+          category.type === 'source'),
     )
     .map((category) => ({
       name: category.name?.trim() || '',
       type: category.type,
       query: category.query.trim(),
+      disabled: category.disabled ?? false,
+      channel: category.channel ?? false,
     }));
 
   parsed.api_site = Object.fromEntries(apiSiteEntries);

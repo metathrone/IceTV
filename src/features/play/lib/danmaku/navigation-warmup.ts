@@ -5,21 +5,28 @@ import {
   rankCandidatesByEpisode,
   searchDanmakuCandidates,
 } from '@/features/play/lib/danmaku/client';
-import { getPersistedEpisodeId } from '@/features/play/lib/danmaku/episode-storage';
+import {
+  getDanmakuMappingRevision,
+  getPersistedEpisodeId,
+} from '@/features/play/lib/danmaku/episode-storage';
+import { usesSiteDanmakuOnly } from '@/features/play/lib/danmaku/external-policy';
 import type { DanmakuLoadContext } from '@/features/play/lib/danmaku/resolve';
 import { DanmakuEpisodeNotFoundError } from '@/features/play/lib/danmaku/types';
+import { readDetailSnapshot } from '@/features/play/lib/detailSnapshot';
 import { getAuthInfoFromBrowserCookie } from '@/lib/auth.client';
 import {
   buildDanmakuScopeKey,
   readDanmakuEpisodeSearchTitle,
 } from '@/lib/local-preferences';
 import { getRuntimeConfig } from '@/lib/runtime-config';
+import { findLocalPlaybackTargetByTitle } from '@/lib/video-prefetch';
 
 const WARMUP_TTL_MS = 60 * 1000;
 const WARMUP_MAX = 12;
 const WARMUP_CANDIDATE_LIMIT = 2;
 
 interface WarmupEntry {
+  mappingRevision: number;
   expiresAt: number;
   promise: Promise<void>;
 }
@@ -147,7 +154,10 @@ async function warmupDanmakuTitleSearch(searchTitle: string) {
 }
 
 export function warmupDanmakuData(context: DanmakuLoadContext): Promise<void> {
-  if (getRuntimeConfig()?.ENABLE_DANMAKU !== true) {
+  if (
+    context.externalDanmakuEnabled === false ||
+    getRuntimeConfig()?.ENABLE_DANMAKU !== true
+  ) {
     return Promise.resolve();
   }
   if (!Number.isSafeInteger(context.episodeIndex) || context.episodeIndex < 0) {
@@ -156,14 +166,24 @@ export function warmupDanmakuData(context: DanmakuLoadContext): Promise<void> {
 
   const key = buildWarmupKey(context);
   const now = Date.now();
+  const mappingRevision = getDanmakuMappingRevision();
   const cached = warmups.get(key);
-  if (cached && cached.expiresAt > now) return cached.promise;
+  if (
+    cached &&
+    cached.expiresAt > now &&
+    cached.mappingRevision === mappingRevision
+  )
+    return cached.promise;
   if (cached) warmups.delete(key);
 
   const promise = runWarmup(context).catch(() => {
     if (warmups.get(key)?.promise === promise) warmups.delete(key);
   });
-  warmups.set(key, { expiresAt: now + WARMUP_TTL_MS, promise });
+  warmups.set(key, {
+    mappingRevision,
+    expiresAt: now + WARMUP_TTL_MS,
+    promise,
+  });
   trimWarmups();
   return promise;
 }
@@ -222,6 +242,10 @@ export function updateDanmakuWarmupPreference(enabled: boolean): void {
 export async function warmupDanmakuForNavigation(
   context: DanmakuLoadContext,
 ): Promise<void> {
+  if (context.externalDanmakuEnabled === false) return;
+  // 入口通常还没有详情；只有快照已确认是短剧或漫剧时才跳过
+  if (usesSiteDanmakuOnly(readDetailSnapshot(context.source, context.videoId)))
+    return;
   if (!(await canWarmupForCurrentAccount())) return;
 
   await warmupDanmakuData(context);
@@ -231,7 +255,15 @@ export async function warmupDanmakuSearchForNavigation(
   searchTitle: string,
 ): Promise<void> {
   const title = searchTitle.trim();
-  if (!title || !(await canWarmupForCurrentAccount())) return;
+  if (!title) return;
+  const target = findLocalPlaybackTargetByTitle(title);
+  if (
+    target &&
+    usesSiteDanmakuOnly(readDetailSnapshot(target.source, target.id))
+  ) {
+    return;
+  }
+  if (!(await canWarmupForCurrentAccount())) return;
 
   try {
     await warmupDanmakuTitleSearch(title);

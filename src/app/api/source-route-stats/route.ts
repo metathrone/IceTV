@@ -1,3 +1,4 @@
+import { unstable_rethrow } from 'next/navigation';
 import { NextRequest, NextResponse } from 'next/server';
 
 import { isGuardFailure, requireActiveUser } from '@/lib/api-auth';
@@ -5,33 +6,93 @@ import { getAvailableApiSites, getConfigForRead } from '@/lib/config';
 import { db } from '@/lib/db';
 import { FixedWindowRateLimiter } from '@/lib/fixed-window-rate-limit';
 import { NO_STORE_HEADERS } from '@/lib/http-cache';
-import { recordSourcePlayOutcome } from '@/lib/source-health.server';
-import type { SourceRouteStatInput } from '@/lib/types';
+import {
+  recordSourcePlayOutcome,
+  recordSourceSmoothness,
+} from '@/lib/source-health.server';
+import type {
+  SourceRouteStatInput,
+  SourceSmoothnessPayload,
+} from '@/lib/types';
 import { normalizeUsername } from '@/lib/username';
 
 export const runtime = 'nodejs';
 
 const MAX_SOURCE_LENGTH = 191;
 const limiter = new FixedWindowRateLimiter(120, 60_000);
-type PlayOutcome = Omit<SourceRouteStatInput, 'routeMode' | 'phase'>;
+type PlayOutcome = Omit<SourceRouteStatInput, 'routeMode' | 'phase'> & {
+  probe?: boolean;
+};
 
-function readOutcome(raw: unknown): PlayOutcome | null {
-  if (!raw || typeof raw !== 'object') return null;
+function readEvent(
+  raw: unknown,
+): Pick<PlayOutcome, 'source' | 'eventAt'> | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
   const record = raw as Record<string, unknown>;
   const source = typeof record.source === 'string' ? record.source.trim() : '';
   if (
     !source ||
     source.length > MAX_SOURCE_LENGTH ||
-    typeof record.success !== 'boolean' ||
     typeof record.eventAt !== 'number' ||
-    !Number.isFinite(record.eventAt) ||
-    record.eventAt <= 0
+    !Number.isFinite(record.eventAt)
+  )
+    return null;
+  const now = Date.now();
+  return {
+    source,
+    eventAt:
+      record.eventAt >= now - 15 * 60_000 && record.eventAt <= now + 60_000
+        ? Math.floor(record.eventAt)
+        : now,
+  };
+}
+
+function readOutcome(raw: unknown): PlayOutcome | null {
+  const event = readEvent(raw);
+  if (!event) return null;
+  const { success, probe } = raw as Record<string, unknown>;
+  if (
+    typeof success !== 'boolean' ||
+    (probe !== undefined && typeof probe !== 'boolean')
+  )
+    return null;
+  return { ...event, success, ...(probe === undefined ? {} : { probe }) };
+}
+
+function readSmooth(raw: unknown): SourceSmoothnessPayload | null {
+  const event = readEvent(raw);
+  if (!event) return null;
+  const { routeMode, mediaType, watchMs, stallMs, stallCount, unknownMs } =
+    raw as Record<string, unknown>;
+  if (
+    (routeMode !== 'browser' && routeMode !== 'server') ||
+    (mediaType !== 'hls' && mediaType !== 'mp4') ||
+    typeof watchMs !== 'number' ||
+    !Number.isFinite(watchMs) ||
+    watchMs < 0 ||
+    watchMs > 600_000 ||
+    typeof stallMs !== 'number' ||
+    !Number.isFinite(stallMs) ||
+    stallMs < 0 ||
+    stallMs > watchMs + 30_000 ||
+    typeof unknownMs !== 'number' ||
+    !Number.isFinite(unknownMs) ||
+    unknownMs < 0 ||
+    unknownMs > watchMs + 30_000 ||
+    typeof stallCount !== 'number' ||
+    !Number.isFinite(stallCount) ||
+    stallCount < 0 ||
+    stallCount > 120
   )
     return null;
   return {
-    source,
-    success: record.success,
-    eventAt: Math.min(Math.floor(record.eventAt), Date.now() + 60_000),
+    ...event,
+    routeMode,
+    mediaType,
+    watchMs: Math.floor(watchMs),
+    stallMs: Math.floor(stallMs),
+    stallCount: Math.floor(stallCount),
+    unknownMs: Math.floor(unknownMs),
   };
 }
 
@@ -67,20 +128,44 @@ export async function POST(request: NextRequest) {
     if (!body || typeof body !== 'object' || Array.isArray(body)) {
       return NextResponse.json({ error: '播放统计格式无效' }, { status: 400 });
     }
-    const input = body as Record<string, unknown>;
-    const legacyStat =
-      input.stat !== null &&
-      typeof input.stat === 'object' &&
-      !Array.isArray(input.stat) &&
-      !('phase' in input.stat);
-    const stat = 'stat' in input && !legacyStat ? readStat(input.stat) : null;
-    const outcome = 'outcome' in input ? readOutcome(input.outcome) : null;
-    if (
-      (!stat && !outcome && !legacyStat) ||
-      ('stat' in input && !stat && !legacyStat) ||
-      ('outcome' in input && !outcome)
-    ) {
+    const envelope = body as Record<string, unknown>;
+    const inputs = 'reports' in envelope ? envelope.reports : [body];
+    if (!Array.isArray(inputs) || !inputs.length || inputs.length > 100) {
       return NextResponse.json({ error: '播放统计格式无效' }, { status: 400 });
+    }
+    const reports: {
+      stat: SourceRouteStatInput | null;
+      outcome: PlayOutcome | null;
+      smooth: SourceSmoothnessPayload | null;
+    }[] = [];
+    for (const raw of inputs) {
+      if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+        return NextResponse.json(
+          { error: '播放统计格式无效' },
+          { status: 400 },
+        );
+      }
+      const input = raw as Record<string, unknown>;
+      const legacyStat =
+        input.stat !== null &&
+        typeof input.stat === 'object' &&
+        !Array.isArray(input.stat) &&
+        !('phase' in input.stat);
+      const stat = 'stat' in input && !legacyStat ? readStat(input.stat) : null;
+      const outcome = 'outcome' in input ? readOutcome(input.outcome) : null;
+      const smooth = 'smooth' in input ? readSmooth(input.smooth) : null;
+      if (
+        (!stat && !outcome && !smooth && !legacyStat) ||
+        ('smooth' in input && !smooth) ||
+        ('stat' in input && !stat && !legacyStat) ||
+        ('outcome' in input && !outcome)
+      ) {
+        return NextResponse.json(
+          { error: '播放统计格式无效' },
+          { status: 400 },
+        );
+      }
+      reports.push({ stat, outcome, smooth });
     }
 
     const config = await getConfigForRead();
@@ -94,29 +179,44 @@ export async function POST(request: NextRequest) {
       ).map((source) => source.key),
     );
     if (
-      (stat && !availableSources.has(stat.source)) ||
-      (outcome && !availableSources.has(outcome.source))
+      reports.some(
+        ({ smooth, stat, outcome }) =>
+          (smooth && !availableSources.has(smooth.source)) ||
+          (stat && !availableSources.has(stat.source)) ||
+          (outcome && !availableSources.has(outcome.source)),
+      )
     ) {
       return NextResponse.json({ error: '播放源不可用' }, { status: 400 });
     }
 
-    await Promise.all([
-      stat ? db.recordSourceRouteStat(stat) : undefined,
-      outcome
-        ? recordSourcePlayOutcome(
-            guardResult.username,
-            outcome.source,
-            outcome.success,
-            outcome.eventAt,
-          )
-        : undefined,
-    ]);
+    for (const { stat, outcome, smooth } of reports) {
+      await Promise.all([
+        smooth &&
+        (smooth.watchMs ||
+          smooth.stallMs ||
+          smooth.stallCount ||
+          smooth.unknownMs)
+          ? recordSourceSmoothness(guardResult.username, smooth)
+          : undefined,
+        stat ? db.recordSourceRouteStat(stat) : undefined,
+        outcome
+          ? recordSourcePlayOutcome(
+              guardResult.username,
+              outcome.source,
+              outcome.success,
+              outcome.eventAt,
+              ...(outcome.probe === undefined ? [] : [outcome.probe]),
+            )
+          : undefined,
+      ]);
+    }
 
     return NextResponse.json(
       { success: true },
       { status: 200, headers: NO_STORE_HEADERS },
     );
   } catch (error) {
+    unstable_rethrow(error);
     console.error('保存源站播放统计失败', error);
     return NextResponse.json({ error: '保存播放统计失败' }, { status: 500 });
   }

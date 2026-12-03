@@ -1,13 +1,14 @@
 'use client';
 
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useContext, useEffect, useRef, useState } from 'react';
 
 import { PLAYER_PANEL_INSET_CLASS } from '@/components/PlayerPanelTabBar';
 import { DanmakuEpisodePicker } from '@/features/play/components/EpisodeSelector/DanmakuEpisodePicker';
-import { MyDanmakuSection } from '@/features/play/components/EpisodeSelector/MyDanmakuSection';
+import { MyDanmakuList } from '@/features/play/components/EpisodeSelector/MyDanmakuList';
 import { OptionSwitchRow } from '@/features/play/components/EpisodeSelector/OptionSwitchRow';
 import { PanelActionButton } from '@/features/play/components/EpisodeSelector/PanelActionButton';
 import { SectionTitle } from '@/features/play/components/EpisodeSelector/SectionTitle';
+import { ExternalDanmakuContext } from '@/features/play/lib/danmaku/external-context';
 import { getDanmakuReloadFeedback } from '@/features/play/lib/danmaku/reload-feedback';
 import type { DanmakuReloadHandler } from '@/features/play/lib/danmaku/types';
 import {
@@ -47,6 +48,7 @@ export const DanmakuTab: React.FC<DanmakuTabProps> = ({
   onReload,
   onHeatmapChange,
 }) => {
+  const externalDanmakuEnabled = useContext(ExternalDanmakuContext);
   const [offset, setOffset] = useState(0);
   const [heatmapEnabled, setHeatmapEnabled] = useState(true);
   const [reloading, setReloading] = useState(false);
@@ -55,6 +57,7 @@ export const DanmakuTab: React.FC<DanmakuTabProps> = ({
   > | null>(null);
   const reloadRequestRef = useRef(0);
   const [myDanmakuToken, setMyDanmakuToken] = useState(0);
+  const [showMyDanmaku, setShowMyDanmaku] = useState(false);
   const userDanmakuEnabled = getRuntimeConfig()?.ENABLE_USER_DANMAKU === true;
 
   const scopeKey = buildDanmakuScopeKey(source, videoId, episodeIndex);
@@ -133,6 +136,24 @@ export const DanmakuTab: React.FC<DanmakuTabProps> = ({
     );
   }
 
+  if (userDanmakuEnabled && showMyDanmaku) {
+    return (
+      <div
+        className={`flex min-h-0 flex-1 flex-col overflow-hidden pb-4 pt-4 ${PLAYER_PANEL_INSET_CLASS}`}
+      >
+        <MyDanmakuList
+          source={source}
+          videoId={videoId}
+          episodeIndex={episodeIndex}
+          scopeKey={scopeKey}
+          refreshToken={myDanmakuToken}
+          onDeleted={() => void onReload?.({ refreshData: false })}
+          onBack={() => setShowMyDanmaku(false)}
+        />
+      </div>
+    );
+  }
+
   return (
     <div
       className={`flex min-h-0 flex-1 flex-col gap-5 overflow-hidden pb-4 pt-4 ${PLAYER_PANEL_INSET_CLASS}`}
@@ -194,21 +215,26 @@ export const DanmakuTab: React.FC<DanmakuTabProps> = ({
           onChange={toggleHeatmap}
           className='w-full !rounded-none px-3'
         />
+        {userDanmakuEnabled && (
+          <div className='flex min-h-12 items-center justify-between gap-3 px-3 py-2'>
+            <span className='text-[13px] text-gray-700 dark:text-gray-200'>
+              我的弹幕
+            </span>
+            <PanelActionButton
+              onClick={() => setShowMyDanmaku(true)}
+              className='-mr-2.5'
+            >
+              管理
+            </PanelActionButton>
+          </div>
+        )}
       </div>
 
-      {userDanmakuEnabled && (
-        <MyDanmakuSection
-          source={source}
-          videoId={videoId}
-          episodeIndex={episodeIndex}
-          scopeKey={scopeKey}
-          refreshToken={myDanmakuToken}
-          onDeleted={() => void onReload?.({ refreshData: false })}
-        />
-      )}
-
       <section className='flex min-h-0 flex-1 flex-col gap-2'>
-        <SectionTitle as='h3' label='弹幕匹配'>
+        <SectionTitle
+          as='h3'
+          label={externalDanmakuEnabled ? '弹幕匹配' : '站内弹幕'}
+        >
           <PanelActionButton
             aria-label='重载弹幕'
             busy={reloading}
@@ -226,13 +252,15 @@ export const DanmakuTab: React.FC<DanmakuTabProps> = ({
             {reloadFeedback.message}
           </p>
         )}
-        <DanmakuEpisodePicker
-          source={source}
-          videoId={videoId}
-          episodeIndex={episodeIndex}
-          searchTitle={searchTitle}
-          onBindingChange={() => void handleBindingChange()}
-        />
+        {externalDanmakuEnabled && (
+          <DanmakuEpisodePicker
+            source={source}
+            videoId={videoId}
+            episodeIndex={episodeIndex}
+            searchTitle={searchTitle}
+            onBindingChange={() => void handleBindingChange()}
+          />
+        )}
       </section>
     </div>
   );
