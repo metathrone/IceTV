@@ -176,6 +176,7 @@ import {
 } from './tracking-sql';
 import {
   AdminVideoReviewPage,
+  CategoryHealthRow,
   Favorite,
   IStorage,
   MetadataRecordPage,
@@ -201,6 +202,9 @@ import {
   SourceRouteStatInput,
   SourceRouteStatsBucket,
   SourceRouteStatsItem,
+  SourceSmoothBreakdownItem,
+  SourceSmoothReporterDaily,
+  SourceSmoothReportInput,
   UserMessageState,
   UserMessageStateUpdate,
   VideoReview,
@@ -3515,6 +3519,103 @@ export class D1Storage implements IStorage {
     )) as SourcePlayReporterSummary[];
   }
 
+  async recordCategoryHealth(row: CategoryHealthRow): Promise<void> {
+    await this.d1.run(
+      `INSERT INTO category_health (
+        category_query, bucket_date, ok_count, empty_count, error_count, latency_ms_sum, latency_samples, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(category_query, bucket_date) DO UPDATE SET
+        ok_count = ok_count + excluded.ok_count,
+        empty_count = empty_count + excluded.empty_count,
+        error_count = error_count + excluded.error_count,
+        latency_ms_sum = latency_ms_sum + excluded.latency_ms_sum,
+        latency_samples = latency_samples + excluded.latency_samples,
+        updated_at = excluded.updated_at`,
+      row.query,
+      row.bucketDate,
+      row.okCount,
+      row.emptyCount,
+      row.errorCount,
+      row.latencyMsSum,
+      row.latencySamples,
+      Date.now(),
+    );
+  }
+
+  async getCategoryHealthDaily(
+    sinceDate: string,
+  ): Promise<CategoryHealthRow[]> {
+    return (await this.d1.all(
+      `SELECT category_query AS query, bucket_date AS bucketDate,
+        ok_count AS okCount, empty_count AS emptyCount, error_count AS errorCount,
+        latency_ms_sum AS latencyMsSum, latency_samples AS latencySamples
+      FROM category_health WHERE bucket_date >= ?
+      ORDER BY bucket_date ASC, category_query ASC`,
+      sinceDate,
+    )) as CategoryHealthRow[];
+  }
+
+  async purgeCategoryHealthBefore(beforeDate: string): Promise<void> {
+    await this.d1.run(
+      'DELETE FROM category_health WHERE bucket_date < ?',
+      beforeDate,
+    );
+  }
+
+  async recordSourceSmoothReport(
+    input: SourceSmoothReportInput,
+  ): Promise<void> {
+    await this.d1.run(
+      `INSERT INTO source_health_smooth (
+        source, bucket_date, reporter, route_mode, media_type,
+        watch_ms, stall_ms, stall_count, unknown_ms, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(source, bucket_date, reporter, route_mode, media_type) DO UPDATE SET
+        watch_ms = watch_ms + excluded.watch_ms,
+        stall_ms = stall_ms + excluded.stall_ms,
+        stall_count = stall_count + excluded.stall_count,
+        unknown_ms = unknown_ms + excluded.unknown_ms,
+        updated_at = excluded.updated_at`,
+      input.source,
+      input.bucketDate,
+      input.reporter,
+      input.routeMode,
+      input.mediaType,
+      input.watchMs,
+      input.stallMs,
+      input.stallCount,
+      input.unknownMs,
+      Date.now(),
+    );
+  }
+
+  async getSourceSmoothReporterDaily(
+    sinceDate: string,
+  ): Promise<SourceSmoothReporterDaily[]> {
+    return (await this.d1.all(
+      `SELECT source, bucket_date AS bucketDate, reporter,
+        SUM(watch_ms) AS watchMs, SUM(stall_ms) AS stallMs, SUM(stall_count) AS stallCount
+      FROM source_health_smooth WHERE bucket_date >= ?
+      GROUP BY source, bucket_date, reporter
+      ORDER BY bucket_date ASC, source ASC, reporter ASC`,
+      sinceDate,
+    )) as SourceSmoothReporterDaily[];
+  }
+
+  async getSourceSmoothBreakdown(
+    sinceDate: string,
+  ): Promise<SourceSmoothBreakdownItem[]> {
+    return (await this.d1.all(
+      `SELECT source, route_mode AS routeMode, media_type AS mediaType,
+        SUM(watch_ms) AS watchMs, SUM(stall_ms) AS stallMs, SUM(stall_count) AS stallCount,
+        SUM(unknown_ms) AS unknownMs, COUNT(*) AS reporterDays
+      FROM source_health_smooth WHERE bucket_date >= ?
+      GROUP BY source, route_mode, media_type
+      ORDER BY source ASC, route_mode ASC, media_type ASC`,
+      sinceDate,
+    )) as SourceSmoothBreakdownItem[];
+  }
+
   async purgeSourceHealthBefore(beforeDate: string): Promise<void> {
     await this.d1.transaction(async () => {
       await this.d1.run(
@@ -3523,6 +3624,10 @@ export class D1Storage implements IStorage {
       );
       await this.d1.run(
         'DELETE FROM source_health_play WHERE bucket_date < ?',
+        beforeDate,
+      );
+      await this.d1.run(
+        'DELETE FROM source_health_smooth WHERE bucket_date < ?',
         beforeDate,
       );
     })();
