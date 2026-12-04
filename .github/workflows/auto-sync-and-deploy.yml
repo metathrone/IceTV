@@ -72,8 +72,8 @@ jobs:
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
         run: |
           if [ -n "$CLOUDFLARE_API_TOKEN" ] && [ -n "$CLOUDFLARE_ACCOUNT_ID" ]; then
-            npx wrangler d1 migrations apply icetv-db --remote
-            npx wrangler deploy
+            npx cf d1 migrations apply 9683d9b1-c03d-46f0-93ec-db503e0f42d4 --dir d1-migrations
+            npx cf deploy
           else
             echo "CLOUDFLARE_API_TOKEN or CLOUDFLARE_ACCOUNT_ID not configured; skipping remote deploy."
           fi
