@@ -297,7 +297,6 @@ describe('SourcesTab source sorting', () => {
   });
 
   it('面板与自动换源对同一组已测源给出相同相对顺序', () => {
-    const now = Date.now();
     const sources = [
       createSource({ id: 'w', source: 'work-failed' }),
       createSource({ id: 'w', source: 'unreliable-fast' }),
@@ -309,6 +308,7 @@ describe('SourcesTab source sorting', () => {
       createSource({ id: 'w', source: 'trusted-slow' }),
     ];
     recordSourceWorkFailure('work-failed', 'w');
+    const now = Date.now();
 
     const infos = new Map<string, VideoInfo>([
       [
